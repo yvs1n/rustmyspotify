@@ -74,7 +74,7 @@
   };
 
   let activeOs = detectOs();
-  let latestTag = 'v0.3.1';
+  let latestTag = 'v0.3.2';
   let liveUrls = {};
 
   function detectOs() {
@@ -204,7 +204,7 @@
         document.querySelectorAll('[data-sim-nav]').forEach((x) => x.classList.toggle('is-on', x === el));
       });
     });
-    document.getElementById('simSideBugBtn')?.addEventListener('click', () => showPopover('GitHub Bug Template', '<div>Opens GitHub Bug issue prefilled with OS, v0.3.1 info & optional screenshot.</div>'));
+    document.getElementById('simSideBugBtn')?.addEventListener('click', () => showPopover('GitHub Bug Template', '<div>Opens GitHub Bug issue prefilled with OS, v0.3.2 info & optional screenshot.</div>'));
     document.getElementById('simSideFbBtn')?.addEventListener('click', () => showPopover('GitHub Feedback Template', '<div>Opens GitHub Feature Request template directly from the menu.</div>'));
     applySimTheme();
     const simPlayBtn = document.getElementById('simPlayBtn');

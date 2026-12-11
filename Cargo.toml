@@ -1,6 +1,6 @@
 [package]
 name = "rustmyspotify"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Lightweight standalone desktop wrapper for Spotify powered by Rust, native WebView2, and Brave's adblock engine"
 

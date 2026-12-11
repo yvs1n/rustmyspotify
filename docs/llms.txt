@@ -6,7 +6,7 @@
 
 - **Developer / Repository:** https://github.com/yvs1n/rustmyspotify
 - **Website:** https://rustmyspotify.yassinr.me/
-- **Current Release:** v0.3.1
+- **Current Release:** v0.3.2
 - **Binary Size (Windows x64 Release):** 3.63 MB
 - **Platforms:** Windows x64 (`rustmyspotify.exe` / `RustMySpotify-win64.zip`), macOS Apple Silicon (`RustMySpotify-macos-arm64.tar.gz`), macOS Intel (`RustMySpotify-macos-x64.tar.gz`), Linux x64 (`RustMySpotify-linux-x64.tar.gz`)
 - **Architecture:** Typed Rust modules (`ipc.rs`, `shortcuts.rs`, `adblock_engine.rs`, `platform.rs`, `icon.rs`, `state.rs`, `updater.rs`) backed by OS webviews with minimal DOM/CSS glue in `src/assets/`

@@ -1,6 +1,6 @@
 # RustMySpotify — Full Project Audit (Dec 2026)
 
-> **Status (v0.3.1):** Priority items 1–3 are fixed — the LICENSE file now exists, the updater verifies SHA-256 digests against `SHA256SUMS.txt` with apply-time re-validation, and CI enforces rustfmt/clippy/cargo-audit plus a tag↔Cargo.toml version guard. Remaining findings below are still valid as of this version.
+> **Status (v0.3.2):** Priority items 1–3 are fixed — the LICENSE file now exists, the updater verifies SHA-256 digests against `SHA256SUMS.txt` with apply-time re-validation, and CI enforces rustfmt/clippy/cargo-audit plus a tag↔Cargo.toml version guard. CI is green on Windows, macOS, and Linux, and the dependency audit passes. Remaining findings below are still valid as of this version.
 
 Scope: all 10 Rust modules (~4,632 lines), build.rs, JS/CSS bridge assets, CI/release workflows, docs website, repo hygiene, and product positioning. All findings verified against the working tree at `bc71a86` (v0.3.0).
 
