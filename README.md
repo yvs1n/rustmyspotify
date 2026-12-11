@@ -91,6 +91,16 @@ Every release ships `SHA256SUMS.txt` for binary verification.
 > xattr -cr RustMySpotify.app && open RustMySpotify.app
 > ```
 
+### Install & first run
+
+**Windows (x64)** — Download `RustMySpotify-win64.zip`, extract it anywhere, and run `rustmyspotify.exe`. Requires the Microsoft Edge WebView2 runtime (preinstalled on Windows 11 and most Windows 10 systems). If SmartScreen warns about an unrecognized app: More info → Run anyway.
+
+**macOS (Apple Silicon / Intel)** — Download `RustMySpotify-macos-arm64.tar.gz` (Apple Silicon) or `RustMySpotify-macos-x64.tar.gz` (Intel), extract it, and open the app. If Gatekeeper blocks the first launch, run `xattr -cr <path-to-app> && open <path-to-app>` once.
+
+**Linux (x64)** — Download `RustMySpotify-linux-x64.tar.gz`, extract it, make the binary executable (`chmod +x rustmyspotify`), and run it. Requires WebKitGTK 4.1 and GTK3 at runtime.
+
+**First launch** — Sign in with your Spotify account in the embedded web view; your session persists between launches. Press the shortcuts key (see Controls & Views) for the full keyboard map.
+
 ### Optional: `spotdl` Downloads
 
 If you want to use the titlebar Download button:
