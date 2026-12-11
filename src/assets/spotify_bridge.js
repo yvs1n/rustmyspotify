@@ -104,12 +104,50 @@
     };
 
     let lastCanDl = null;
+    // Promo surfaces ("Install App", "Download the free app", "Explore Premium")
+    // re-render with fresh nodes, so hide them by text on every sync.
+    const PROMO_RE = /^(install app|download the free app|get the free app|explore premium|upgrade to premium|get premium)$/i;
+    const hidePromos = () => {
+        const host = document.getElementById('global-nav-bar');
+        if (!host) return;
+        for (const el of host.querySelectorAll('button, a')) {
+            if (el.closest('#rms-titlebar-host, #rms-kbd-host')) continue;
+            const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (PROMO_RE.test(text) && el.style.display !== 'none') {
+                el.style.display = 'none';
+                el.dataset.rmsPromo = '1';
+            }
+        }
+    };
+
+    // Now Playing view side panel: Spotify always renders it (420px, with the
+    // animated cover-art canvas), and its own Hide button is a no-op in this
+    // webview, so the injected CSS keeps it display:none until the user asks
+    // for it — the Show button or a click on the track art pins it open
+    // (html[data-rms-npv="open"]); "Hide Now Playing view" unpins. This also
+    // covers the startup "download the app" promo rendered inside the panel.
+    let npvPinned = false;
+    document.addEventListener('click', (e) => {
+        const t = e.target;
+        if (!(t instanceof Element)) return;
+        if (t.closest('button[aria-label="Show Now Playing view" i], [data-testid="cover-art-button"], [data-testid="now-playing-widget"], [data-testid="now-playing-widget-v2"]')) {
+            npvPinned = true;
+        } else if (t.closest('button[aria-label="Hide Now Playing view" i]')) {
+            npvPinned = false;
+        }
+    }, true);
+    const syncNpv = () => {
+        document.documentElement.dataset.rmsNpv = npvPinned ? 'open' : 'closed';
+    };
+
     const syncDom = () => {
         if (!document.documentElement) return;
         document.documentElement.dataset.rmsOs = state.platformOs;
         document.documentElement.dataset.rmsSeparateBar = window.__rmsSeparateBar ? '1' : '0';
         document.documentElement.dataset.rmsTier = state.accountTier || 'unknown';
         replaceClassicSpotifyLogo();
+        hidePromos();
+        syncNpv();
         syncTracklistFocus();
         if (window.__rmsSeparateBar) {
             const canDl = Boolean(findDownloadableUrl());
@@ -296,10 +334,10 @@
                 .app-title { font-size:12.5px; font-weight:600; color:var(--rms-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
                 .tools { display:inline-flex; align-items:center; gap:6px; }
                 .pill { appearance:none; border:0; background:rgb(255 255 255 / 0.06); box-shadow:0 0 0 1px rgb(255 255 255 / 0.11); color:var(--rms-text); display:inline-flex; align-items:center; justify-content:center; width:28px; height:24px; border-radius:999px; cursor:pointer; }
-                .pill:hover { background:rgb(255 255 255 / 0.14); }
-                .pill.active-shield { color:var(--rms-green); box-shadow:0 0 0 1px rgb(30 215 96 / 0.28); }
+                .pill:hover { background:rgb(255 255 255 / 0.14); box-shadow:none; }
+                .pill.active-shield { color:var(--rms-text); box-shadow:none; }
                 .pill.off { color:var(--rms-muted); opacity:0.65; }
-                .pill.ready-dl { color:var(--rms-rust); box-shadow:0 0 0 1px rgb(222 114 43 / 0.35); }
+                .pill.ready-dl { color:var(--rms-text); box-shadow:none; }
                 .pill.disabled-dl { display:none; }
                 .pill.update-pill { display:none; width:auto; padding:0 10px; gap:5px; background:rgb(30 215 96 / 0.16); color:var(--rms-green); font-size:11px; font-weight:600; }
                 .pill.update-pill.visible { display:inline-flex; }
@@ -501,6 +539,60 @@
         root.appendChild(host);
         root.appendChild(kHost);
         render();
+
+        // Hover-control: moving the pointer across Spotify's volume bar in the
+        // now-playing widget maps the pointer position (horizontal or vertical)
+        // to the native app-volume mixer, so the in-page bar, tray, taskbar,
+        // and popover all drive the same volume. React keeps owning its slider;
+        // we only mirror the resulting ratio into the app mixer.
+        let volHoverRaf = false;
+        const volumeHover = (e) => {
+            if (!state.nativeMixer || inAdBreak) return;
+            const slider = document.querySelector('[data-testid="volume-bar"] input[type="range"]');
+            if (!slider) return;
+            const r = slider.getBoundingClientRect();
+            if (!r.width || !r.height) return;
+            const ratio = r.width >= r.height
+                ? (e.clientX - r.left) / r.width
+                : (r.bottom - e.clientY) / r.height;
+            const vol = Math.round(Math.max(0, Math.min(1, ratio)) * 100);
+            if (vol !== state.volume || state.muted) {
+                state.volume = vol;
+                state.muted = false;
+                render();
+                if (!volHoverRaf) {
+                    volHoverRaf = true;
+                    requestAnimationFrame(() => { volHoverRaf = false; window.ipc?.postMessage(`volume:${state.volume}`); });
+                }
+            }
+        };
+        const watchVolumeBar = () => {
+            const bar = document.querySelector('[data-testid="volume-bar"]');
+            if (!bar || bar.dataset.rmsVolHover === '1') return;
+            bar.dataset.rmsVolHover = '1';
+            bar.addEventListener('pointermove', volumeHover);
+            bar.addEventListener('pointerdown', volumeHover);
+            bar.addEventListener('wheel', (e) => {
+                if (!state.nativeMixer || inAdBreak) return;
+                e.preventDefault();
+                const delta = e.deltaY < 0 ? 5 : -5;
+                state.volume = Math.max(0, Math.min(100, state.volume + delta));
+                if (state.volume > 0) state.muted = false;
+                render();
+                window.ipc?.postMessage(`volume:${state.volume}`);
+            }, { passive: false });
+            const muteBtn = bar.querySelector('[data-testid="volume-bar-toggle-mute-button"]');
+            // Route the bar's mute icon to the app mixer (native mixer owns the
+            // audible output; Spotify's internal mute would be a no-op here).
+            muteBtn?.addEventListener('click', (e) => {
+                if (!state.nativeMixer) return;
+                e.preventDefault();
+                e.stopPropagation();
+                window.ipc?.postMessage('mute:toggle');
+            }, true);
+        };
+        window.__rmsWatchVolumeBar = watchVolumeBar;
+
         window.ipc?.postMessage('ui:ready');
     };
 
@@ -694,6 +786,7 @@
 
     const onReady = () => {
         injectStyle(); syncDom(); mountTitlebar(); syncPlaybackState();
+        window.__rmsWatchVolumeBar?.();
         document.querySelectorAll('img').forEach(optimizeImg);
         handleAdPlayback(); inspectAccountDom();
         new MutationObserver((mutations) => {
@@ -706,6 +799,7 @@
                     else n.querySelectorAll?.('img').forEach(optimizeImg);
                 });
             }
+            window.__rmsWatchVolumeBar?.();
             syncPlaybackState(); handleAdPlayback(); inspectAccountDom(); syncDom();
         }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'src', 'srcset'] });
         window.addEventListener('popstate', syncDom);

@@ -59,12 +59,12 @@
     font-size: 11px; font-weight: 600;
     transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
   }
-  .pill:hover { background: rgb(255 255 255 / 0.14); box-shadow: 0 0 0 1px rgb(255 255 255 / 0.22); }
+  .pill:hover { background: rgb(255 255 255 / 0.14); box-shadow: none; }
   .pill:focus-visible, .win-btn:focus-visible { outline: 2px solid var(--rms-green); outline-offset: 2px; }
-  .pill.active-shield { color: var(--rms-green); box-shadow: 0 0 0 1px rgb(30 215 96 / 0.28); }
+  .pill.active-shield { color: var(--rms-text); box-shadow: none; }
   .pill.off { color: var(--rms-muted); opacity: 0.65; }
-  .pill.ready-dl { color: var(--rms-rust); box-shadow: 0 0 0 1px rgb(222 114 43 / 0.35); }
-  .pill.ready-dl:hover { background: rgb(222 114 43 / 0.18); }
+  .pill.ready-dl { color: var(--rms-text); box-shadow: none; }
+  .pill.ready-dl:hover { background: rgb(255 255 255 / 0.14); }
   .pill.dim { color: var(--rms-muted); }
   .pill.disabled-dl { display: none; }
   .pill.update-pill {

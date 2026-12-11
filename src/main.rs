@@ -376,7 +376,7 @@ fn main() {
              --disable-renderer-backgrounding \
              --disable-domain-reliability \
              --no-pings \
-             --disk-cache-size=67108864 \
+             --disk-cache-size=268435456 \
              --disable-features=msWebOOUI,msPdfOOUI,Translate \
              --enable-gpu-rasterization",
         );

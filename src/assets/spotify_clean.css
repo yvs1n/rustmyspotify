@@ -52,6 +52,20 @@ a[href*="open.spotify.com/download"],
     display: none !important;
 }
 
+/* Promo buttons in the top nav ("Install App", "Download the free app",
+   "Explore Premium") get display:none from the bridge on first sync; these
+   attribute selectors catch the pre-JS first paint and any re-created nodes. */
+#global-nav-bar [data-testid="upgrade-button"],
+#global-nav-bar a[aria-label="Install App" i],
+#global-nav-bar a[href*="/download"] { display: none !important; }
+
+/* The Now Playing side panel is hidden from the first paint (it contains the
+   "download the app" promo and the auto-playing animated cover art). The
+   bridge re-enables it when the user clicks the track art or "Show Now
+   Playing view" by flipping html[data-rms-npv="open"]. */
+#Desktop_PanelContainer_Id { display: none !important; }
+html[data-rms-npv="open"] #Desktop_PanelContainer_Id { display: block !important; }
+
 html:not([data-rms-tier="premium"]) [data-testid="upgrade-button"],
 html:not([data-rms-tier="premium"]) [data-testid="explore-premium-button"],
 html:not([data-rms-tier="premium"]) a[href*="/premium"],
