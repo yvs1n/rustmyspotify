@@ -136,7 +136,53 @@ fn main() {
     let mut event_loop_builder = EventLoopBuilder::<UserEvent>::with_user_event();
     #[cfg(target_os = "windows")]
     event_loop_builder.with_theme(Some(TaoTheme::Dark));
+    #[cfg(target_os = "windows")]
+    let native_kbd_rx = {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, MSG, WM_KEYDOWN, WM_SYSKEYDOWN,
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        event_loop_builder.with_msg_hook(move |raw| {
+            // SAFETY: tao passes a pointer to a live MSG for the duration of the call.
+            let msg = unsafe { &*(raw as *const MSG) };
+            if !matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                return false;
+            }
+            // Keys addressed to a WebView2 control (or its inner Chromium windows)
+            // are handled by the injected JS bridge, which also covers the separated
+            // titlebar. Only keys that land on the native top-level window fall
+            // through to here — the classic "Alt+Tab / tray restore loses webview
+            // focus" gap where Space and friends would otherwise do nothing.
+            let mut class_buf = [0u16; 48];
+            let class_len = unsafe { GetClassNameW(msg.hwnd, &mut class_buf) };
+            if class_len > 0 {
+                let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                if class_name == "WRY_WEBVIEW"
+                    || class_name.contains("Chrome")
+                    || class_name == "MSCTFIME UI"
+                {
+                    return false;
+                }
+            }
+            if let Some(command) = native_kbd_command(msg) {
+                let _ = tx.send(command.to_string());
+                return true;
+            }
+            false
+        });
+        rx
+    };
     let event_loop = event_loop_builder.build();
+    #[cfg(target_os = "windows")]
+    {
+        let kbd_proxy = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            while let Ok(command) = native_kbd_rx.recv() {
+                let _ = kbd_proxy.send_event(UserEvent::IpcMessage(command));
+            }
+        });
+    }
     #[cfg(target_os = "macos")]
     let _app_menu = init_macos_menu_bar();
 
@@ -1499,6 +1545,84 @@ fn install_webview2_adblocker(
             &mut token,
         );
     }
+}
+
+#[cfg(target_os = "windows")]
+fn native_kbd_command(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> Option<&'static str> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+
+    // VK codes (WinUser.h); kept local so the mapping is independent of the
+    // windows crate's generated constant layout.
+    const VK_SPACE: u32 = 0x20;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+    const VK_SHIFT: i32 = 0x10;
+    const KC_K: u32 = b'K' as u32;
+    const KC_N: u32 = b'N' as u32;
+    const KC_P: u32 = b'P' as u32;
+    const KC_J: u32 = b'J' as u32;
+    const KC_L: u32 = b'L' as u32;
+    const KC_M: u32 = b'M' as u32;
+    const KC_B: u32 = b'B' as u32;
+    const VK_OEM_COMMA: u32 = 0xBC; // ',' / '<'
+    const VK_OEM_PERIOD: u32 = 0xBE; // '.' / '>'
+    const VK_OEM_2: u32 = 0xBF; // '/' / '?'
+    const VK_OEM_4: u32 = 0xDB; // '['
+    const VK_OEM_6: u32 = 0xDD; // ']'
+    const VK_OEM_PLUS: u32 = 0xBB; // '=' / '+'
+    const VK_OEM_MINUS: u32 = 0xBD; // '-' / '_'
+    const VK_LEFT: u32 = 0x25;
+    const VK_RIGHT: u32 = 0x27;
+
+    // Bit 30 of lParam: previous key state — 1 means auto-repeat.
+    if (msg.lParam.0 as u32) & 0x4000_0000 != 0 {
+        return None;
+    }
+    // GetKeyState reflects the current modifier state on this thread.
+    let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
+    let vk = msg.wParam.0 as u32;
+
+    if !ctrl && !alt && !shift {
+        match vk {
+            VK_SPACE | KC_K => return Some("kbd:play_pause"),
+            KC_N => return Some("kbd:next"),
+            KC_P => return Some("kbd:prev"),
+            KC_J => return Some("kbd:seek_back"),
+            KC_L => return Some("kbd:seek_fwd"),
+            VK_OEM_4 => return Some("kbd:seek_back"), // [
+            VK_OEM_6 => return Some("kbd:seek_fwd"),  // ]
+            KC_M => return Some("mute:toggle"),
+            KC_B => return Some("shield:toggle"),
+            VK_OEM_2 => return Some("kbd:search"), // /
+            VK_OEM_PLUS => return Some("volume_delta:5"),
+            VK_OEM_MINUS => return Some("volume_delta:-5"),
+            _ => {}
+        }
+    } else if !ctrl && !alt && shift {
+        match vk {
+            VK_OEM_2 => return Some("kbd:help"),            // ?
+            VK_OEM_PERIOD => return Some("kbd:next"),       // >
+            VK_OEM_COMMA => return Some("kbd:prev"),        // <
+            VK_OEM_PLUS => return Some("volume_delta:5"),   // +
+            VK_OEM_MINUS => return Some("volume_delta:-5"), // _
+            _ => {}
+        }
+    } else if ctrl && !alt && !shift {
+        match vk {
+            VK_LEFT => return Some("kbd:prev"),
+            VK_RIGHT => return Some("kbd:next"),
+            _ => {}
+        }
+    } else if alt && !ctrl && !shift {
+        match vk {
+            VK_LEFT => return Some("nav:back"),
+            VK_RIGHT => return Some("nav:forward"),
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
