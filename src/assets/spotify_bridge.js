@@ -120,24 +120,57 @@
         }
     };
 
-    // Now Playing view side panel: Spotify always renders it (420px, with the
-    // animated cover-art canvas), and its own Hide button is a no-op in this
-    // webview, so the injected CSS keeps it display:none until the user asks
-    // for it — the Show button or a click on the track art pins it open
-    // (html[data-rms-npv="open"]); "Hide Now Playing view" unpins. This also
-    // covers the startup "download the app" promo rendered inside the panel.
-    let npvPinned = false;
-    document.addEventListener('click', (e) => {
-        const t = e.target;
-        if (!(t instanceof Element)) return;
-        if (t.closest('button[aria-label="Show Now Playing view" i], [data-testid="cover-art-button"], [data-testid="now-playing-widget"], [data-testid="now-playing-widget-v2"]')) {
-            npvPinned = true;
-        } else if (t.closest('button[aria-label="Hide Now Playing view" i]')) {
-            npvPinned = false;
+    // Collapse the right-sidebar grid slot cleanly when it is empty or only
+    // holds Spotify's "Download Spotify for ..." desktop upsell card. Real
+    // panels (Queue, Now Playing, Connect, Friends) stay 100% native so their
+    // own Show/Hide/Close buttons work without leaving an empty skeleton box.
+    const syncRightPanel = () => {
+        const main = document.getElementById('main-view');
+        const panel = document.getElementById('Desktop_PanelContainer_Id');
+        const rootGrid = main?.parentElement;
+        if (!main || !rootGrid) return;
+        let rightSlot = null;
+        if (panel) {
+            let cur = panel;
+            while (cur && cur.parentElement !== rootGrid) cur = cur.parentElement;
+            if (cur && cur !== main) rightSlot = cur;
         }
-    }, true);
-    const syncNpv = () => {
-        document.documentElement.dataset.rmsNpv = npvPinned ? 'open' : 'closed';
+        if (!rightSlot) {
+            rightSlot = Array.from(rootGrid.children).find((el) => {
+                if (el === main || el.id === 'Desktop_LeftSidebar_Id' || el.id === 'global-nav-bar' || el.id === 'lyrics-cinema') return false;
+                return getComputedStyle(el).gridArea === 'right-sidebar';
+            }) || null;
+        }
+        if (!rightSlot) return;
+
+        const target = panel || rightSlot;
+        const text = (target.textContent || '').trim();
+        const hasRealPanel = Boolean(
+            target.querySelector(
+                '[data-testid="queue-page"], [data-testid="NPV"], [data-testid="now-playing-view"], [data-testid="connect-picker"], [data-testid="tracklist-row"], [aria-label*="Queue" i], [aria-label*="Now playing" i], [aria-label*="Connect to a device" i], [aria-label*="Friend Activity" i]'
+            )
+        );
+        const isDownloadPromo = !hasRealPanel && (
+            Boolean(target.querySelector('a[href*="/download"], button[aria-label*="Download" i]')) ||
+            /Download Spotify for|Get the Spotify app|Enjoy high-quality audio, offline playback/i.test(text)
+        );
+        const shouldCollapse = !hasRealPanel && (text.length === 0 || isDownloadPromo);
+
+        if (shouldCollapse) {
+            if (rightSlot.dataset.rmsEmptyRight !== '1') {
+                rightSlot.dataset.rmsEmptyRight = '1';
+            }
+            if (rootGrid.style.getPropertyValue('--right-sidebar-width') !== '0px') {
+                rootGrid.style.setProperty('--right-sidebar-width', '0px');
+            }
+        } else {
+            if (rightSlot.dataset.rmsEmptyRight) {
+                delete rightSlot.dataset.rmsEmptyRight;
+            }
+            if (rootGrid.style.getPropertyValue('--right-sidebar-width') === '0px') {
+                rootGrid.style.removeProperty('--right-sidebar-width');
+            }
+        }
     };
 
     const syncDom = () => {
@@ -147,7 +180,7 @@
         document.documentElement.dataset.rmsTier = state.accountTier || 'unknown';
         replaceClassicSpotifyLogo();
         hidePromos();
-        syncNpv();
+        syncRightPanel();
         syncTracklistFocus();
         if (window.__rmsSeparateBar) {
             const canDl = Boolean(findDownloadableUrl());
@@ -540,14 +573,14 @@
         root.appendChild(kHost);
         render();
 
-        // Hover-control: moving the pointer across Spotify's volume bar in the
-        // now-playing widget maps the pointer position (horizontal or vertical)
-        // to the native app-volume mixer, so the in-page bar, tray, taskbar,
-        // and popover all drive the same volume. React keeps owning its slider;
-        // we only mirror the resulting ratio into the app mixer.
-        let volHoverRaf = false;
-        const volumeHover = (e) => {
+        // Sync Spotify's bottom-bar volume slider with the native app mixer on
+        // click, drag, and mouse-wheel (never on passive hover, which previously
+        // snapped volume to 0% when crossing the mute button).
+        let volDragRaf = false;
+        let isDraggingVol = false;
+        const applySliderFromPointer = (e) => {
             if (!state.nativeMixer || inAdBreak) return;
+            if (e.target instanceof Element && e.target.closest('[data-testid="volume-bar-toggle-mute-button"]')) return;
             const slider = document.querySelector('[data-testid="volume-bar"] input[type="range"]');
             if (!slider) return;
             const r = slider.getBoundingClientRect();
@@ -560,18 +593,27 @@
                 state.volume = vol;
                 state.muted = false;
                 render();
-                if (!volHoverRaf) {
-                    volHoverRaf = true;
-                    requestAnimationFrame(() => { volHoverRaf = false; window.ipc?.postMessage(`volume:${state.volume}`); });
+                if (!volDragRaf) {
+                    volDragRaf = true;
+                    requestAnimationFrame(() => { volDragRaf = false; window.ipc?.postMessage(`volume:${state.volume}`); });
                 }
             }
         };
         const watchVolumeBar = () => {
             const bar = document.querySelector('[data-testid="volume-bar"]');
-            if (!bar || bar.dataset.rmsVolHover === '1') return;
-            bar.dataset.rmsVolHover = '1';
-            bar.addEventListener('pointermove', volumeHover);
-            bar.addEventListener('pointerdown', volumeHover);
+            if (!bar || bar.dataset.rmsVolHook === '1') return;
+            bar.dataset.rmsVolHook = '1';
+            bar.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0) return;
+                if (e.target instanceof Element && e.target.closest('[data-testid="volume-bar-toggle-mute-button"]')) return;
+                isDraggingVol = true;
+                applySliderFromPointer(e);
+            });
+            bar.addEventListener('pointermove', (e) => {
+                if (!isDraggingVol || !(e.buttons & 1)) { isDraggingVol = false; return; }
+                applySliderFromPointer(e);
+            });
+            window.addEventListener('pointerup', () => { isDraggingVol = false; });
             bar.addEventListener('wheel', (e) => {
                 if (!state.nativeMixer || inAdBreak) return;
                 e.preventDefault();
@@ -582,8 +624,6 @@
                 window.ipc?.postMessage(`volume:${state.volume}`);
             }, { passive: false });
             const muteBtn = bar.querySelector('[data-testid="volume-bar-toggle-mute-button"]');
-            // Route the bar's mute icon to the app mixer (native mixer owns the
-            // audible output; Spotify's internal mute would be a no-op here).
             muteBtn?.addEventListener('click', (e) => {
                 if (!state.nativeMixer) return;
                 e.preventDefault();
@@ -592,6 +632,35 @@
             }, true);
         };
         window.__rmsWatchVolumeBar = watchVolumeBar;
+
+        // Re-bind all HTMLMediaElements to the OS default audio sink when a
+        // Bluetooth headset / speaker connects or disconnects so audio switches
+        // automatically without requiring an app restart.
+        let audioRebindTimer = null;
+        const rebindAudioOutput = async () => {
+            const mediaEls = new Set([...trackedMedia, ...document.querySelectorAll('audio, video')]);
+            for (const el of mediaEls) {
+                if (typeof el.setSinkId === 'function') {
+                    try {
+                        await el.setSinkId('default');
+                    } catch (_) {
+                        try { await el.setSinkId(''); } catch (_) {}
+                    }
+                }
+            }
+        };
+        window.__rmsAudioDeviceChanged = () => {
+            if (audioRebindTimer) clearTimeout(audioRebindTimer);
+            audioRebindTimer = setTimeout(() => {
+                audioRebindTimer = null;
+                rebindAudioOutput();
+            }, 180);
+        };
+        try {
+            navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+                window.__rmsAudioDeviceChanged?.();
+            });
+        } catch (_) {}
 
         window.ipc?.postMessage('ui:ready');
     };
@@ -717,10 +786,18 @@
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
             if (k === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); history.back(); return; }
             if (k === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); history.forward(); return; }
-            const jumps = { '1': '/', '2': '/search', '3': '/collection/tracks', '4': '/genre/0JQ5DAqbMKFz6FAsUtgAab', '5': '/collection/playlists' };
+            const jumps = {
+                '1': { path: '/', sel: '[data-testid="home-button"], a[href="/"]' },
+                '2': { path: '/search', sel: 'a[href="/search"], [data-testid="browse-button"]' },
+                '3': { path: '/collection/tracks', sel: 'a[href="/collection/tracks"]' },
+                '4': { path: '/genre/0JQ5DAqbMKFz6FAsUtgAab', sel: null },
+                '5': { path: '/collection/playlists', sel: 'a[href="/collection/playlists"]' }
+            };
             if (jumps[k]) {
                 e.preventDefault(); e.stopPropagation();
-                history.pushState({}, '', jumps[k]); window.dispatchEvent(new PopStateEvent('popstate'));
+                const link = jumps[k].sel ? document.querySelector(jumps[k].sel) : null;
+                if (link) link.click();
+                else { history.pushState({}, '', jumps[k].path); window.dispatchEvent(new PopStateEvent('popstate')); }
                 setTimeout(() => window.__rmsFocusRegion('main'), 100);
                 return;
             }
@@ -766,19 +843,16 @@
             if (k === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); window.__rmsPrevTrack(); return; }
             if (k === 'ArrowUp' || k === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); window.ipc?.postMessage(`volume_delta:${k === 'ArrowUp' ? 5 : -5}`); return; }
         }
-        if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && active?.type !== 'range' && active?.getAttribute?.('role') !== 'slider'
+        if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && active && active !== document.body && active !== document.documentElement
+            && active.type !== 'range' && active.getAttribute?.('role') !== 'slider'
+            && !active.closest?.('[role="menu"], [role="listbox"], [role="dialog"], [aria-modal="true"]')
             && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(k)) {
             const region = detectRegion();
             if (region === 'bar') return;
             const sel = region === 'sidebar' ? '#Desktop_LeftSidebar_Id'
                 : (region === 'player' ? '[data-testid="now-playing-bar"]' : '#main-view main, #main-view, main');
             const list = getRegionFocusables(sel);
-            if (!list.length) return;
-            if (!list.includes(active)) {
-                e.preventDefault(); e.stopPropagation();
-                list[0].focus(); list[0].scrollIntoView({ block: 'nearest' });
-                return;
-            }
+            if (!list.length || !list.includes(active)) return;
             const next = spatialStep(active, list, k);
             if (next) { e.preventDefault(); e.stopPropagation(); next.focus(); next.scrollIntoView({ block: 'nearest' }); }
         }
@@ -789,8 +863,19 @@
         window.__rmsWatchVolumeBar?.();
         document.querySelectorAll('img').forEach(optimizeImg);
         handleAdPlayback(); inspectAccountDom();
+
+        let syncTimer = null;
+        const scheduleSync = () => {
+            if (syncTimer) return;
+            syncTimer = setTimeout(() => {
+                syncTimer = null;
+                if (!document.getElementById('rms-titlebar-host')) mountTitlebar();
+                window.__rmsWatchVolumeBar?.();
+                syncPlaybackState(); handleAdPlayback(); inspectAccountDom(); syncDom();
+            }, 100);
+        };
+
         new MutationObserver((mutations) => {
-            if (!document.getElementById('rms-titlebar-host')) mountTitlebar();
             for (const m of mutations) {
                 if (m.type === 'attributes' && m.target.tagName === 'IMG') optimizeImg(m.target);
                 else m.addedNodes?.forEach((n) => {
@@ -799,10 +884,9 @@
                     else n.querySelectorAll?.('img').forEach(optimizeImg);
                 });
             }
-            window.__rmsWatchVolumeBar?.();
-            syncPlaybackState(); handleAdPlayback(); inspectAccountDom(); syncDom();
+            scheduleSync();
         }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'src', 'srcset'] });
-        window.addEventListener('popstate', syncDom);
+        window.addEventListener('popstate', () => { syncDom(); setTimeout(syncDom, 150); });
     };
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onReady, { once: true });

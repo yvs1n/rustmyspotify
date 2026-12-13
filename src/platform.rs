@@ -28,12 +28,13 @@ mod imp {
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use windows::Win32::Media::Audio::{
-        IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
-        MMDeviceEnumerator, eMultimedia, eRender,
+        DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eMultimedia, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree,
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -760,8 +761,50 @@ mod imp {
         tree
     }
 
+    unsafe fn apply_volume_to_device(
+        device: &IMMDevice,
+        pids: &HashSet<u32>,
+        level: f32,
+        muted: bool,
+    ) -> bool {
+        let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
+        else {
+            return false;
+        };
+        let Ok(sessions) = (unsafe { manager.GetSessionEnumerator() }) else {
+            return false;
+        };
+        let Ok(count) = (unsafe { sessions.GetCount() }) else {
+            return false;
+        };
+
+        let mut applied = false;
+        for idx in 0..count {
+            let Ok(control) = (unsafe { sessions.GetSession(idx) }) else {
+                continue;
+            };
+            let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(session_pid) = (unsafe { control2.GetProcessId() }) else {
+                continue;
+            };
+            if !pids.contains(&session_pid) {
+                continue;
+            }
+            if let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>()
+                && unsafe { simple_vol.SetMasterVolume(level, std::ptr::null()) }.is_ok()
+                && unsafe { simple_vol.SetMute(muted, std::ptr::null()) }.is_ok()
+            {
+                applied = true;
+            }
+        }
+        applied
+    }
+
     /// Applies per-app WASAPI master volume (0..=100) and mute state to every active
-    /// Windows audio session owned by this app or its WebView2 child processes.
+    /// Windows audio session owned by this app or its WebView2 child processes across
+    /// all active render endpoints (so Bluetooth / headset switches stay in sync).
     pub fn apply_app_volume(volume_percent: u8, muted: bool) -> bool {
         let pids = collect_process_tree_pids();
         let level = (f32::from(volume_percent.min(100))) / 100.0;
@@ -772,43 +815,67 @@ mod imp {
             else {
                 return false;
             };
-            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-                return false;
-            };
-            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-                return false;
-            };
-            let Ok(sessions) = manager.GetSessionEnumerator() else {
-                return false;
-            };
-            let Ok(count) = sessions.GetCount() else {
-                return false;
-            };
 
             let mut applied = false;
-            for idx in 0..count {
-                let Ok(control) = sessions.GetSession(idx) else {
-                    continue;
-                };
-                let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
-                    continue;
-                };
-                let Ok(session_pid) = control2.GetProcessId() else {
-                    continue;
-                };
-                if !pids.contains(&session_pid) {
-                    continue;
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                && let Ok(dev_count) = collection.GetCount()
+            {
+                for idx in 0..dev_count {
+                    if let Ok(device) = collection.Item(idx)
+                        && apply_volume_to_device(&device, &pids, level, muted)
+                    {
+                        applied = true;
+                    }
                 }
-                if let Ok(simple_vol) = control.cast::<ISimpleAudioVolume>()
-                    && simple_vol.SetMasterVolume(level, std::ptr::null()).is_ok()
-                    && simple_vol.SetMute(muted, std::ptr::null()).is_ok()
-                {
-                    applied = true;
-                }
+            } else if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                applied = apply_volume_to_device(&device, &pids, level, muted);
             }
 
             applied
         }
+    }
+
+    unsafe fn default_render_endpoint_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }.ok()?;
+        let pwstr = unsafe { device.GetId() }.ok()?;
+        let id = unsafe { pwstr.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+        id
+    }
+
+    /// Watches the Windows default multimedia render endpoint (e.g. connecting or
+    /// disconnecting Bluetooth headphones) and invokes `on_change` whenever it switches.
+    pub fn start_audio_device_watcher<F: Fn() + Send + 'static>(on_change: F) {
+        let _ = std::thread::Builder::new()
+            .name("rms-audio-watcher".to_string())
+            .spawn(move || unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                    &MMDeviceEnumerator,
+                    None,
+                    CLSCTX_ALL,
+                ) else {
+                    return;
+                };
+
+                let mut last_id = default_render_endpoint_id(&enumerator);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let Some(current_id) = default_render_endpoint_id(&enumerator) else {
+                        continue;
+                    };
+                    match last_id.as_deref() {
+                        Some(prev) if prev != current_id => {
+                            last_id = Some(current_id);
+                            on_change();
+                        }
+                        None => {
+                            last_id = Some(current_id);
+                        }
+                        _ => {}
+                    }
+                }
+            });
     }
 }
 
@@ -835,6 +902,8 @@ mod imp {
     pub fn apply_app_volume(_volume_percent: u8, _muted: bool) -> bool {
         false
     }
+
+    pub fn start_audio_device_watcher<F: Fn() + Send + 'static>(_on_change: F) {}
 
     #[cfg(target_os = "macos")]
     pub fn configure_macos_unified_toolbar(ns_window: *mut core::ffi::c_void) {
@@ -1139,6 +1208,7 @@ pub use imp::{
     TaskbarMediaBar, acquire_single_instance, apply_app_volume,
     capture_window_screenshot_to_clipboard, launch_spotdl_in_cmd, open_external_url,
     open_path_in_default_app, pick_download_folder, set_app_user_model_id,
+    start_audio_device_watcher,
 };
 
 #[cfg(target_os = "windows")]

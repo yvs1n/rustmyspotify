@@ -59,12 +59,17 @@ a[href*="open.spotify.com/download"],
 #global-nav-bar a[aria-label="Install App" i],
 #global-nav-bar a[href*="/download"] { display: none !important; }
 
-/* The Now Playing side panel is hidden from the first paint (it contains the
-   "download the app" promo and the auto-playing animated cover art). The
-   bridge re-enables it when the user clicks the track art or "Show Now
-   Playing view" by flipping html[data-rms-npv="open"]. */
-#Desktop_PanelContainer_Id { display: none !important; }
-html[data-rms-npv="open"] #Desktop_PanelContainer_Id { display: block !important; }
+/* Collapse the entire right-sidebar grid slot cleanly when it is empty or
+   only contains Spotify's "Download Spotify for Windows/macOS" promo banner.
+   Real panels (Queue, Now Playing, Connect to a device, Friends) render and
+   close natively without leaving an empty skeleton column behind. */
+[data-rms-empty-right="1"] {
+    display: none !important;
+    width: 0 !important;
+    min-width: 0 !important;
+    max-width: 0 !important;
+    overflow: hidden !important;
+}
 
 html:not([data-rms-tier="premium"]) [data-testid="upgrade-button"],
 html:not([data-rms-tier="premium"]) [data-testid="explore-premium-button"],

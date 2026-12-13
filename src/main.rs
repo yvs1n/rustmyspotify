@@ -103,6 +103,8 @@ enum UserEvent {
     BlockedIncremented,
     UpdateStaged(StagedUpdate),
     UpdateCheckedNone,
+    AudioDeviceChanged,
+    ReapplyAppVolume,
     Taskbar(TaskbarCommand),
     TrayClick(TrayIconEvent),
     TrayMenu(MenuEvent),
@@ -546,6 +548,12 @@ fn main() {
     let update_proxy = event_loop.create_proxy();
 
     spawn_update_check(update_proxy.clone(), true);
+
+    let audio_watch_proxy = event_loop.create_proxy();
+    platform::start_audio_device_watcher(move || {
+        let _ = audio_watch_proxy.send_event(UserEvent::AudioDeviceChanged);
+    });
+    let audio_retry_proxy = event_loop.create_proxy();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1103,6 +1111,20 @@ fn main() {
                         }
                     }
                 }
+                UserEvent::AudioDeviceChanged => {
+                    platform::apply_app_volume(settings.app_volume, settings.app_muted);
+                    let _ = webview.evaluate_script("window.__rmsAudioDeviceChanged?.();");
+                    let retry_proxy = audio_retry_proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                        let _ = retry_proxy.send_event(UserEvent::ReapplyAppVolume);
+                        std::thread::sleep(std::time::Duration::from_millis(1000));
+                        let _ = retry_proxy.send_event(UserEvent::ReapplyAppVolume);
+                    });
+                }
+                UserEvent::ReapplyAppVolume => {
+                    platform::apply_app_volume(settings.app_volume, settings.app_muted);
+                }
                 UserEvent::Taskbar(cmd) => match cmd {
                     TaskbarCommand::Prev => {
                         let _ = webview.evaluate_script(scripts::JS_PREV_TRACK);
@@ -1558,12 +1580,14 @@ fn native_kbd_command(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> Opt
     const VK_MENU: i32 = 0x12;
     const VK_SHIFT: i32 = 0x10;
     const KC_K: u32 = b'K' as u32;
+    const KC_F: u32 = b'F' as u32;
     const KC_N: u32 = b'N' as u32;
     const KC_P: u32 = b'P' as u32;
     const KC_J: u32 = b'J' as u32;
     const KC_L: u32 = b'L' as u32;
     const KC_M: u32 = b'M' as u32;
     const KC_B: u32 = b'B' as u32;
+    const VK_F10: u32 = 0x79;
     const VK_OEM_COMMA: u32 = 0xBC; // ',' / '<'
     const VK_OEM_PERIOD: u32 = 0xBE; // '.' / '>'
     const VK_OEM_2: u32 = 0xBF; // '/' / '?'
@@ -1572,7 +1596,9 @@ fn native_kbd_command(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> Opt
     const VK_OEM_PLUS: u32 = 0xBB; // '=' / '+'
     const VK_OEM_MINUS: u32 = 0xBD; // '-' / '_'
     const VK_LEFT: u32 = 0x25;
+    const VK_UP: u32 = 0x26;
     const VK_RIGHT: u32 = 0x27;
+    const VK_DOWN: u32 = 0x28;
 
     // Bit 30 of lParam: previous key state — 1 means auto-repeat.
     if (msg.lParam.0 as u32) & 0x4000_0000 != 0 {
@@ -1598,6 +1624,7 @@ fn native_kbd_command(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> Opt
             VK_OEM_2 => return Some("kbd:search"), // /
             VK_OEM_PLUS => return Some("volume_delta:5"),
             VK_OEM_MINUS => return Some("volume_delta:-5"),
+            VK_F10 => return Some("nav:focus_bar"),
             _ => {}
         }
     } else if !ctrl && !alt && shift {
@@ -1607,12 +1634,19 @@ fn native_kbd_command(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> Opt
             VK_OEM_COMMA => return Some("kbd:prev"),        // <
             VK_OEM_PLUS => return Some("volume_delta:5"),   // +
             VK_OEM_MINUS => return Some("volume_delta:-5"), // _
+            VK_UP => return Some("volume_delta:5"),
+            VK_DOWN => return Some("volume_delta:-5"),
+            VK_LEFT => return Some("kbd:seek_back"),
+            VK_RIGHT => return Some("kbd:seek_fwd"),
             _ => {}
         }
     } else if ctrl && !alt && !shift {
         match vk {
+            KC_F | KC_K => return Some("kbd:search"),
             VK_LEFT => return Some("kbd:prev"),
             VK_RIGHT => return Some("kbd:next"),
+            VK_UP => return Some("volume_delta:5"),
+            VK_DOWN => return Some("volume_delta:-5"),
             _ => {}
         }
     } else if alt && !ctrl && !shift {
@@ -1823,6 +1857,7 @@ fn toggle_window_visibility(
         window.set_visible(true);
         window.set_minimized(false);
         window.set_focus();
+        let _ = webview.focus();
         *is_hidden = false;
         #[cfg(target_os = "windows")]
         let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
