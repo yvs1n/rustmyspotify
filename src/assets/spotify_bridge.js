@@ -243,15 +243,68 @@
     // Media / ad-skip tracking + account tier check
     const trackedMedia = new Set();
     let adSkipReported = false;
+    let adBtnSkipped = false;
     let inAdBreak = false;
-    const registerMedia = (el) => {
-        if (el && (el.tagName === 'AUDIO' || el.tagName === 'VIDEO')) {
-            trackedMedia.add(el);
-            if (!state.nativeMixer) {
-                el.volume = Math.max(0, Math.min(1, state.volume / 100));
-                if (!inAdBreak) el.muted = state.muted;
+    let adRushTimer = null;
+
+    const isAdPlayingNow = () => {
+        if (!state.shield) return false;
+        const docTitle = (document.title || '').trim();
+        if (/^Advertisement\b/i.test(docTitle)) return true;
+        const metaTitle = (navigator.mediaSession?.metadata?.title || '').trim();
+        if (/^Advertisement\b/i.test(metaTitle)) return true;
+        return Boolean(document.querySelector(
+            '[data-testid="context-item-info-ad-title"], [data-testid="context-item-info-ad-subtitle"], [data-testid="context-item-info-ad"], [data-testid="ad-countdown-timer"], [data-testid="ad-title"], [data-testid="ad-link"], [data-testid="now-playing-widget"] a[href*="ads.spotify.com"], [data-testid="now-playing-bar"] [aria-label*="Advertisement" i]'
+        ));
+    };
+
+    const rushAdMedia = (el) => {
+        if (!el) return;
+        if (el.__rmsSavedMute === undefined) el.__rmsSavedMute = el.muted;
+        if (el.__rmsSavedRate === undefined) el.__rmsSavedRate = el.playbackRate || 1;
+        el.muted = true;
+        try {
+            if (el.playbackRate < 16) el.playbackRate = 16;
+            el.defaultPlaybackRate = 16;
+        } catch (_) {}
+        if (!el.paused && !el.ended && Number.isFinite(el.duration) && el.duration > 0.35 && el.readyState >= 1) {
+            let maxBuf = 0;
+            try {
+                for (let i = 0; i < el.buffered.length; i++) {
+                    const end = el.buffered.end(i);
+                    if (end > maxBuf) maxBuf = end;
+                }
+            } catch (_) {}
+            if (maxBuf > el.currentTime + 0.35) {
+                try {
+                    el.currentTime = Math.min(el.duration - 0.12, maxBuf - 0.08);
+                } catch (_) {}
+            } else if (el.src && !el.src.startsWith('blob:') && el.currentTime < el.duration - 0.25) {
+                try {
+                    el.currentTime = el.duration - 0.12;
+                } catch (_) {}
             }
         }
+    };
+
+    const registerMedia = (el) => {
+        if (!el || (el.tagName !== 'AUDIO' && el.tagName !== 'VIDEO')) return;
+        trackedMedia.add(el);
+        if (!el.__rmsTracked) {
+            el.__rmsTracked = true;
+            const onEvent = () => handleAdPlayback();
+            for (const ev of ['play', 'playing', 'loadedmetadata', 'durationchange', 'ratechange']) {
+                el.addEventListener(ev, onEvent, true);
+            }
+            el.addEventListener('timeupdate', () => {
+                if (inAdBreak || isAdPlayingNow()) handleAdPlayback();
+            }, true);
+        }
+        if (!state.nativeMixer) {
+            el.volume = Math.max(0, Math.min(1, state.volume / 100));
+            if (!inAdBreak) el.muted = state.muted;
+        }
+        if (inAdBreak) rushAdMedia(el);
     };
     try {
         const origCreate = document.createElement.bind(document);
@@ -262,8 +315,26 @@
         };
     } catch (_) {}
     try {
+        const OrigAudio = window.Audio;
+        if (typeof OrigAudio === 'function') {
+            window.Audio = function(...args) {
+                const el = new OrigAudio(...args);
+                registerMedia(el);
+                return el;
+            };
+            window.Audio.prototype = OrigAudio.prototype;
+        }
+    } catch (_) {}
+    try {
+        const origPlay = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function(...args) {
+            registerMedia(this);
+            return origPlay.apply(this, args);
+        };
+    } catch (_) {}
+    try {
         const origFetch = window.fetch.bind(window);
-        const adRe = /\/(gabo-receiver-service|sponsored-content)\b|adeventtracker\.spotify\.com/i;
+        const adRe = /https?:\/\/[^/]*spclient[^/]*\.spotify\.com\/(?:ads|ad-logic|ads-identity-web-enricher|ad-dsa-metadata-lookup|sponsoredplaylist|gabo-receiver-service|sponsored-content)\b|https?:\/\/(?:adeventtracker|ads-fa|ads)\.spotify\.com\b/i;
         window.fetch = async function(input, init) {
             const url = typeof input === 'string' ? input : (input && input.url) || '';
             if (state.shield && adRe.test(url)) {
@@ -313,15 +384,33 @@
 
     const handleAdPlayback = () => {
         document.querySelectorAll('audio, video').forEach(registerMedia);
-        const adNow = state.shield && (/^Advertisement\b/i.test((document.title || '').trim()) ||
-            Boolean(document.querySelector('[data-testid="context-item-info-ad"], [data-testid="ad-title"], [data-testid="ad-link"]')));
+        const adNow = isAdPlayingNow();
         if (adNow) {
             inAdBreak = true;
             if (!adSkipReported) { adSkipReported = true; window.ipc?.postMessage('ad:skipped'); }
-            trackedMedia.forEach((el) => { if (el.__rmsSavedMute === undefined) el.__rmsSavedMute = el.muted; el.muted = true; });
+            if (!adBtnSkipped) {
+                const skipBtn = document.querySelector('[data-testid="control-button-skip-forward"]');
+                if (skipBtn && !skipBtn.disabled && skipBtn.getAttribute('aria-disabled') !== 'true') {
+                    adBtnSkipped = true;
+                    skipBtn.click();
+                }
+            }
+            trackedMedia.forEach(rushAdMedia);
+            if (!adRushTimer) {
+                adRushTimer = setInterval(() => {
+                    if (!isAdPlayingNow()) { handleAdPlayback(); return; }
+                    trackedMedia.forEach(rushAdMedia);
+                }, 60);
+            }
         } else if (inAdBreak) {
-            inAdBreak = false; adSkipReported = false;
+            inAdBreak = false; adSkipReported = false; adBtnSkipped = false;
+            if (adRushTimer) { clearInterval(adRushTimer); adRushTimer = null; }
             trackedMedia.forEach((el) => {
+                try {
+                    el.playbackRate = el.__rmsSavedRate ?? 1;
+                    el.defaultPlaybackRate = 1;
+                } catch (_) {}
+                delete el.__rmsSavedRate;
                 el.muted = state.nativeMixer ? (el.__rmsSavedMute ?? false) : state.muted;
                 delete el.__rmsSavedMute;
             });

@@ -1,6 +1,6 @@
 # RustMySpotify — Full Project Audit (Dec 2026)
 
-> **Status (v0.3.4):** Priority items 1–3 are fixed — the LICENSE file now exists, the updater verifies SHA-256 digests against `SHA256SUMS.txt` with apply-time re-validation, and CI enforces rustfmt/clippy/cargo-audit plus a tag↔Cargo.toml version guard. CI is green on Windows, macOS, and Linux, and the dependency audit passes. v0.3.4 fixes the empty right-sidebar grid skeleton, adds automatic Windows audio/Bluetooth output switching and multi-endpoint WASAPI volume sync, removes passive hover volume snapping, and refines keyboard navigation. Remaining findings below are still valid as of this version.
+> **Status (v0.3.5):** Priority items 1–3 are fixed — the LICENSE file now exists, the updater verifies SHA-256 digests against `SHA256SUMS.txt` with apply-time re-validation, and CI enforces rustfmt/clippy/cargo-audit plus a tag↔Cargo.toml version guard. CI is green on Windows, macOS, and Linux, and the dependency audit passes. v0.3.5 blocks Spotify `/ads/`, `/ad-logic/`, `/ads-identity-web-enricher/`, and `/sponsoredplaylist/` endpoints and fast-forwards/auto-ends server-injected audio ad breaks instead of leaving them muted/unskippable. Remaining findings below are still valid as of this version.
 
 Scope: all 10 Rust modules (~4,632 lines), build.rs, JS/CSS bridge assets, CI/release workflows, docs website, repo hygiene, and product positioning. All findings verified against the working tree at `bc71a86` (v0.3.0).
 

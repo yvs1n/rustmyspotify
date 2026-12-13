@@ -5,7 +5,7 @@ use adblock::request::Request;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const CACHE_MAGIC: &[u8; 8] = b"RMSADB04";
+const CACHE_MAGIC: &[u8; 8] = b"RMSADB05";
 
 const DEFAULT_CUSTOM_FILTERS_TEMPLATE: &str = "\
 ! RustMySpotify Custom Filters (Brave / Adblock Plus / uBlock syntax)
@@ -21,15 +21,23 @@ const DEFAULT_CUSTOM_FILTERS_TEMPLATE: &str = "\
 /// endpoints and third-party ad networks while keeping playback CDNs,
 /// Widevine DRM, storage-resolve, artwork, search, lyrics, and OAuth untouched.
 pub const BUILTIN_RULES: &str = r#"
-! === Spotify ad & telemetry beacons (never block audio/ad-audio CDNs or playback control) ===
+! === Spotify ad & telemetry endpoints (never block audio/ad-audio CDNs or playback control) ===
 ||adeventtracker.spotify.com^
 ||ads.spotify.com^
+||ads-fa.spotify.com^
 ||analytics.spotify.com^
 ||pixel.spotify.com^
 ||log.spotify.com^
 ||log2.spotify.com^
+*spclient*.spotify.com/ads/
+*spclient*.spotify.com/ad-logic/
+*spclient*.spotify.com/ads-identity-web-enricher/
+*spclient*.spotify.com/ad-dsa-metadata-lookup
+*spclient*.spotify.com/sponsoredplaylist/
 *spclient*.spotify.com/gabo-receiver-service/
 *spclient*.spotify.com/sponsored-content/
+||spotify.com/ads/
+||spotify.com/ad-logic/
 
 ! === Third-party ad & tracking networks (EasyList / EasyPrivacy core) ===
 ||doubleclick.net^
@@ -75,12 +83,12 @@ pub const BUILTIN_RULES: &str = r#"
 ||clarity.ms^
 
 ! === Cosmetic hiding on Spotify Web Player ===
+open.spotify.com##[data-testid="home-ads-container"]
 open.spotify.com##[data-testid="ad-slot-container"]
 open.spotify.com##[data-testid="billboard-ad"]
 open.spotify.com##[data-testid="hpto-ad"]
 open.spotify.com##[data-testid="sponsored-playlist-card"]
-open.spotify.com##[data-testid="context-item-info-ad"]
-open.spotify.com##[aria-label*="Advertisement"]
+open.spotify.com##[data-testid="scroll-card-ad"]
 open.spotify.com##div[class*="ad-slot"]
 "#;
 
@@ -289,6 +297,24 @@ mod tests {
                 "https://open.spotify.com/",
                 "xhr",
                 "GET",
+            ),
+            BlockAction::EmptyJson
+        );
+        assert_eq!(
+            engine.evaluate_request(
+                "https://spclient.wg.spotify.com/ads/v2/config",
+                "https://open.spotify.com/",
+                "fetch",
+                "GET",
+            ),
+            BlockAction::EmptyJson
+        );
+        assert_eq!(
+            engine.evaluate_request(
+                "https://spclient.wg.spotify.com/ads-identity-web-enricher/v1/gpcSignals",
+                "https://open.spotify.com/",
+                "fetch",
+                "POST",
             ),
             BlockAction::EmptyJson
         );
