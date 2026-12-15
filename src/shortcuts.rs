@@ -104,13 +104,28 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     },
     ShortcutSpec {
         group: ShortcutGroup::ViewsApp,
-        label: "Search",
-        keys: &["/", "Ctrl+K"],
+        label: "Command Palette",
+        keys: &["Ctrl+K"],
     },
     ShortcutSpec {
         group: ShortcutGroup::ViewsApp,
-        label: "Queue / Lyrics / NP View",
-        keys: &["Q", "Y", "V"],
+        label: "Search",
+        keys: &["/", "Ctrl+F"],
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::ViewsApp,
+        label: "Word-by-Word Lyrics",
+        keys: &["Y"],
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::ViewsApp,
+        label: "Mini Player / Private (6h)",
+        keys: &["Ctrl+M", "Ctrl+Shift+P"],
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::ViewsApp,
+        label: "Queue / Now Playing View",
+        keys: &["Q", "V"],
     },
     ShortcutSpec {
         group: ShortcutGroup::ViewsApp,

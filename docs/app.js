@@ -30,7 +30,7 @@
       primaryHref: `${DL_BASE}/RustMySpotify-win64.zip`,
       altText: 'Direct .exe',
       altHref: `${DL_BASE}/rustmyspotify.exe`,
-      cmd: 'certutil -hashfile rustmyspotify.exe SHA256',
+      cmd: 'scoop bucket add rustmyspotify https://github.com/yvs1n/rustmyspotify && scoop install rustmyspotify',
       assetFile: 'RustMySpotify-win64.zip',
       runtime: 'WebView2 (system)',
       keys: ['RustMySpotify-win64.zip', 'rustmyspotify.exe']
@@ -573,11 +573,36 @@
     });
   }
 
+  function renderChangelog() {
+    const feed = document.getElementById('changelogFeed');
+    const items = Array.isArray(window.RMS_CHANGELOG) ? window.RMS_CHANGELOG : [];
+    if (!feed || !items.length) return;
+    feed.innerHTML = items
+      .map((rel) => {
+        const entries = (rel.items || [])
+          .map((it) => {
+            const title = it.t ? `<strong>${it.t}:</strong> ` : '';
+            return `<li>${title}${it.d}</li>`;
+          })
+          .join('');
+        const date = rel.date ? `<span class="changelog-date tabular">${rel.date}</span>` : '';
+        return `<article class="changelog-card">
+          <div class="changelog-head">
+            <code class="version-pill tabular">${rel.v}</code>
+            ${date}
+          </div>
+          <ul class="changelog-list">${entries}</ul>
+        </article>`;
+      })
+      .join('');
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('.os-option').forEach((btn) => {
       btn.addEventListener('click', () => renderPlatform(btn.dataset.os));
     });
     renderPlatform(activeOs);
+    renderChangelog();
     setupInteractions();
     syncReleaseApi();
   });

@@ -1,20 +1,32 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod adblock_engine;
+mod content_filter;
+mod discord_rpc;
+mod hotkeys;
+mod http;
 mod icon;
 mod icon_math;
 mod ipc;
+mod log;
+mod lyrics;
+mod mini_player;
+mod notifications;
 mod platform;
+mod romanize;
 mod scripts;
 mod sha256;
 mod shortcuts;
 mod state;
+mod stats;
+mod tier2;
 mod updater;
+mod win_shell;
 
 #[cfg(target_os = "windows")]
 use adblock_engine::BlockAction;
 use adblock_engine::{AdblockEngine, custom_filters_path};
-use platform::{TaskbarCommand, TaskbarMediaBar};
+use platform::AudioEvent;
 use state::{AppSettings, WindowGeometry};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -36,6 +48,7 @@ use tray_icon::menu::AboutMetadata;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use updater::StagedUpdate;
+use win_shell::{TaskbarCommand, TaskbarMediaBar};
 #[cfg(not(target_os = "macos"))]
 use wry::Rect;
 use wry::{
@@ -103,25 +116,42 @@ enum UserEvent {
     BlockedIncremented,
     UpdateStaged(StagedUpdate),
     UpdateCheckedNone,
-    AudioDeviceChanged,
+    Audio(AudioEvent),
     ReapplyAppVolume,
     Taskbar(TaskbarCommand),
     TrayClick(TrayIconEvent),
     TrayMenu(MenuEvent),
+    Tier2(tier2::Tier2Event),
 }
 
 fn main() {
-    updater::cleanup_old_binary();
-    let Some(_single_instance) = platform::acquire_single_instance() else {
+    let data_dir = state::app_data_dir();
+    if std::env::args().any(|arg| arg == "--smoke-test") {
+        log::init(&data_dir);
+        let _ = WindowGeometry::load(&data_dir.join("window.cfg"));
+        let _ = AppSettings::load(&data_dir.join("app.cfg"));
+        let _ = AdblockEngine::load_or_build(&data_dir);
+        updater::cleanup_old_binary(&data_dir);
+        log::info("smoke", "headless smoke test passed");
+        log::shutdown();
+        return;
+    }
+
+    let jump_cmd = platform::parse_jump_command_arg(std::env::args());
+    let Some(_single_instance) = platform::acquire_single_instance(jump_cmd) else {
         return;
     };
+
+    log::init(&data_dir);
+    log::install_panic_hook(&data_dir);
+    updater::cleanup_old_binary(&data_dir);
     platform::set_app_user_model_id();
+    win_shell::apply_dark_tray_menu_theme();
 
     let enable_devtools = std::env::args().any(|arg| arg == "--devtools");
     #[cfg(target_os = "windows")]
     let enable_cdp = std::env::args().any(|arg| arg == "--cdp");
 
-    let data_dir = state::app_data_dir();
     let profile_dir = data_dir.join("profile");
     let geom_path = data_dir.join("window.cfg");
     let app_cfg_path = data_dir.join("app.cfg");
@@ -129,6 +159,14 @@ fn main() {
 
     let mut geometry = WindowGeometry::load(&geom_path);
     let mut settings = AppSettings::load(&app_cfg_path);
+    let mut startup_notices = state::take_recovery_notices();
+    if let Some(crash_log) = log::take_unreported_crash(&data_dir) {
+        log::warn(
+            "crash",
+            &format!("previous session panicked; log at {}", crash_log.display()),
+        );
+        startup_notices.push("Recovered from previous crash — crash log saved".to_string());
+    }
 
     let adblock = Rc::new(RefCell::new(AdblockEngine::load_or_build(&data_dir)));
     let shield_enabled = Rc::new(Cell::new(settings.shield_enabled));
@@ -253,9 +291,10 @@ fn main() {
         platform::apply_dark_titlebar(hwnd);
         window.set_taskbar_icon(win_icon);
         let tb_proxy = event_loop.create_proxy();
-        platform::install_taskbar_hook(hwnd, move |cmd| {
+        win_shell::install_taskbar_hook(hwnd, move |cmd| {
             let _ = tb_proxy.send_event(UserEvent::Taskbar(cmd));
         });
+        win_shell::register_windows_shell(&data_dir);
     }
 
     let mut web_context = WebContext::new(Some(profile_dir));
@@ -474,16 +513,28 @@ fn main() {
     );
     let item_reload = MenuItem::new("Reload Player", true, None);
     let item_feedback = MenuItem::new("Send Feedback / Feature Request...", true, None);
+    let item_mini = MenuItem::new("Mini Player", true, None);
+    let item_private = MenuItem::new(
+        if settings.is_private_session_active(state::unix_now_secs()) {
+            "Private Session: On (6h)"
+        } else {
+            "Private Session: Off"
+        },
+        true,
+        None,
+    );
     let item_quit = MenuItem::new("Quit", true, None);
 
     let _ = tray_menu.append_items(&[
         &item_toggle,
+        &item_mini,
         &PredefinedMenuItem::separator(),
         &item_play_pause,
         &item_next,
         &item_prev,
         &vol_submenu,
         &PredefinedMenuItem::separator(),
+        &item_private,
         &item_shield,
         &item_edit_filters,
         &item_reload_filters,
@@ -495,6 +546,8 @@ fn main() {
     ]);
 
     let toggle_id = item_toggle.id().clone();
+    let mini_id = item_mini.id().clone();
+    let private_id = item_private.id().clone();
     let play_pause_id = item_play_pause.id().clone();
     let next_id = item_next.id().clone();
     let prev_id = item_prev.id().clone();
@@ -537,6 +590,8 @@ fn main() {
 
     let mut is_hidden = false;
     let mut is_playing = false;
+    let mut paused_by_call = false;
+    let mut last_progress: Option<u16> = None;
     let mut staged_update: Option<StagedUpdate> = None;
     let mut spotdl_available = platform::is_spotdl_installed();
     let mut account_tier = String::from("unknown");
@@ -550,12 +605,20 @@ fn main() {
     spawn_update_check(update_proxy.clone(), true);
 
     let audio_watch_proxy = event_loop.create_proxy();
-    platform::start_audio_device_watcher(move || {
-        let _ = audio_watch_proxy.send_event(UserEvent::AudioDeviceChanged);
+    platform::start_audio_device_watcher(move |ev| {
+        let _ = audio_watch_proxy.send_event(UserEvent::Audio(ev));
     });
     let audio_retry_proxy = event_loop.create_proxy();
+    let tier2_proxy = event_loop.create_proxy();
+    let mut tier2 = tier2::Tier2Coordinator::new(
+        data_dir.clone(),
+        &settings,
+        hwnd,
+        tier2_proxy.clone(),
+        UserEvent::Tier2,
+    );
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
         #[cfg(not(target_os = "macos"))]
         let titlebar_opt: Option<&wry::WebView> = Some(&titlebar_webview);
@@ -564,9 +627,23 @@ fn main() {
 
         match event {
             Event::WindowEvent {
+                window_id,
+                event: ref win_ev,
+                ..
+            } if tier2.mini_window_id() == Some(window_id) => {
+                tier2.handle_mini_window_event(
+                    window_id,
+                    win_ev,
+                    &webview,
+                    &mut settings,
+                    &app_cfg_path,
+                );
+            }
+            Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                tier2.flush_on_exit();
                 save_state_and_exit(
                     &window,
                     &mut geometry,
@@ -634,6 +711,7 @@ fn main() {
                         let _ = tray.set_tooltip(Some(display_title));
                     }
                     platform::apply_app_volume(settings.app_volume, settings.app_muted);
+                    tier2.sync_bridge(&webview, &settings);
                 }
                 UserEvent::PageFinished(url) => {
                     if url.starts_with("chrome-error://") {
@@ -659,6 +737,7 @@ fn main() {
                         &account_tier,
                     );
                     platform::apply_app_volume(settings.app_volume, settings.app_muted);
+                    tier2.sync_bridge(&webview, &settings);
                 }
                 UserEvent::BlockedIncremented => {
                     let count = blocked_count.get();
@@ -744,12 +823,15 @@ fn main() {
                             }
                         }
                         ipc::IpcCommand::KbdPlayPause => {
+                            tier2.toasts.note_media_control();
                             let _ = webview.evaluate_script("window.__rmsPlayPause?.();");
                         }
                         ipc::IpcCommand::KbdNext => {
+                            tier2.toasts.note_media_control();
                             let _ = webview.evaluate_script("window.__rmsNextTrack?.();");
                         }
                         ipc::IpcCommand::KbdPrev => {
+                            tier2.toasts.note_media_control();
                             let _ = webview.evaluate_script("window.__rmsPrevTrack?.();");
                         }
                         ipc::IpcCommand::KbdSeekBack => {
@@ -796,12 +878,17 @@ fn main() {
                                 spotdl_available,
                                 &account_tier,
                             );
+                            if let Some(notice) = startup_notices.drain(..).next() {
+                                send_toast(&webview, titlebar_opt, &notice);
+                            }
+                            tier2.sync_bridge(&webview, &settings);
                         }
                         ipc::IpcCommand::UpdateApply => {
                             if let Some(ref update) = staged_update
                                 && updater::apply_staged_update(&update.staged_path, true)
                             {
                                 staged_update = None;
+                                tier2.flush_on_exit();
                                 save_state_and_exit(
                                     &window,
                                     &mut geometry,
@@ -853,6 +940,7 @@ fn main() {
                             );
                         }
                         ipc::IpcCommand::WinClose => {
+                            tier2.flush_on_exit();
                             save_state_and_exit(
                                 &window,
                                 &mut geometry,
@@ -882,8 +970,10 @@ fn main() {
                         }
                         ipc::IpcCommand::StatePlaying => {
                             is_playing = true;
+                            paused_by_call = false;
                             if let Some(ref mut bar) = taskbar_bar {
                                 bar.update_state(true, settings.app_volume, settings.app_muted);
+                                bar.set_progress(true, last_progress);
                             }
                             platform::apply_app_volume(settings.app_volume, settings.app_muted);
                         }
@@ -891,6 +981,13 @@ fn main() {
                             is_playing = false;
                             if let Some(ref mut bar) = taskbar_bar {
                                 bar.update_state(false, settings.app_volume, settings.app_muted);
+                                bar.set_progress(false, last_progress);
+                            }
+                        }
+                        ipc::IpcCommand::PlaybackProgress(permille) => {
+                            last_progress = permille;
+                            if let Some(ref mut bar) = taskbar_bar {
+                                bar.set_progress(is_playing, last_progress);
                             }
                         }
                         ipc::IpcCommand::OpenFeedback { kind, capture } => {
@@ -1109,30 +1206,249 @@ fn main() {
                         ipc::IpcCommand::Toast(toast_msg) => {
                             send_toast(&webview, titlebar_opt, &toast_msg);
                         }
+                        ipc::IpcCommand::TrackMeta {
+                            track_id,
+                            title,
+                            artist,
+                            album,
+                            art_url,
+                            pos_ms,
+                            dur_ms,
+                            playing,
+                            is_ad,
+                            artist_ids,
+                        } => {
+                            let snap = tier2::TrackSnapshot {
+                                track_id,
+                                title,
+                                artist,
+                                album,
+                                art_url,
+                                pos_ms,
+                                dur_ms,
+                                playing,
+                                is_ad,
+                                artist_ids,
+                                updated_at: std::time::Instant::now(),
+                            };
+                            tier2.handle_track_meta(
+                                snap,
+                                &settings,
+                                &webview,
+                                &tier2_proxy,
+                                UserEvent::Tier2,
+                            );
+                        }
+                        ipc::IpcCommand::PrivateToggle => {
+                            let now = state::unix_now_secs();
+                            if settings.is_private_session_active(now) {
+                                settings.stop_private_session();
+                                item_private.set_text("Private Session: Off");
+                                send_toast(&webview, titlebar_opt, "Private Session ended");
+                            } else {
+                                settings.start_private_session(now);
+                                item_private.set_text("Private Session: On (6h)");
+                                send_toast(&webview, titlebar_opt, "Private Session on for 6h");
+                            }
+                            settings.save(&app_cfg_path);
+                            tier2.update_discord_on_settings(&settings);
+                            tier2.sync_bridge(&webview, &settings);
+                        }
+                        ipc::IpcCommand::DiscordToggle => {
+                            settings.discord_rpc_enabled = !settings.discord_rpc_enabled;
+                            settings.save(&app_cfg_path);
+                            tier2.update_discord_on_settings(&settings);
+                            tier2.sync_bridge(&webview, &settings);
+                            send_toast(
+                                &webview,
+                                titlebar_opt,
+                                if settings.discord_rpc_enabled {
+                                    "Discord Rich Presence enabled"
+                                } else {
+                                    "Discord Rich Presence paused"
+                                },
+                            );
+                        }
+                        ipc::IpcCommand::DiscordSetId(id) => {
+                            let cleaned = id.trim().to_string();
+                            if !cleaned.is_empty() && !cleaned.chars().all(|c| c.is_ascii_digit()) {
+                                send_toast(&webview, titlebar_opt, "Discord App ID must be numeric");
+                            } else {
+                                settings.discord_client_id =
+                                    (!cleaned.is_empty()).then_some(cleaned);
+                                settings.save(&app_cfg_path);
+                                tier2.update_discord_on_settings(&settings);
+                                tier2.sync_bridge(&webview, &settings);
+                                send_toast(
+                                    &webview,
+                                    titlebar_opt,
+                                    if settings.discord_client_id.is_some() {
+                                        "Discord App ID saved"
+                                    } else {
+                                        "Discord App ID cleared"
+                                    },
+                                );
+                            }
+                        }
+                        ipc::IpcCommand::ToastsToggle => {
+                            settings.song_toasts_enabled = !settings.song_toasts_enabled;
+                            settings.save(&app_cfg_path);
+                            tier2.sync_bridge(&webview, &settings);
+                            send_toast(
+                                &webview,
+                                titlebar_opt,
+                                if settings.song_toasts_enabled {
+                                    "Smart Song Toasts enabled"
+                                } else {
+                                    "Smart Song Toasts disabled"
+                                },
+                            );
+                        }
+                        ipc::IpcCommand::RomanizeToggle => {
+                            settings.lyrics_romanize = !settings.lyrics_romanize;
+                            settings.save(&app_cfg_path);
+                            tier2.resync_active_lyrics(&webview, &settings);
+                            tier2.sync_bridge(&webview, &settings);
+                        }
+                        ipc::IpcCommand::AiFilterCycle => {
+                            settings.ai_filter_mode = settings.ai_filter_mode.cycle();
+                            settings.save(&app_cfg_path);
+                            tier2.sync_bridge(&webview, &settings);
+                            send_toast(
+                                &webview,
+                                titlebar_opt,
+                                &format!("AI Artist Filter: {}", settings.ai_filter_mode.as_str()),
+                            );
+                        }
+                        ipc::IpcCommand::SnoozeAdd { kind, id, label } => {
+                            tier2.add_snooze(&kind, &id, &label);
+                            tier2.sync_bridge(&webview, &settings);
+                            send_toast(&webview, titlebar_opt, "Snoozed for 30 days");
+                        }
+                        ipc::IpcCommand::SnoozeRemove { kind, id } => {
+                            tier2.remove_snooze(&kind, &id);
+                            tier2.sync_bridge(&webview, &settings);
+                            send_toast(&webview, titlebar_opt, "Removed 30-day snooze");
+                        }
+                        ipc::IpcCommand::HotkeySet {
+                            scope,
+                            action_id,
+                            combo,
+                        } => match tier2.set_hotkey(&scope, &action_id, &combo, hwnd) {
+                            Ok(saved) => {
+                                tier2.sync_bridge(&webview, &settings);
+                                let msg = if saved.is_empty() {
+                                    "Hotkey cleared".to_string()
+                                } else {
+                                    format!("Saved {scope} hotkey: {saved}")
+                                };
+                                send_toast(&webview, titlebar_opt, &msg);
+                            }
+                            Err(err) => {
+                                send_toast(&webview, titlebar_opt, &err);
+                            }
+                        },
+                        ipc::IpcCommand::HotkeyReset => {
+                            tier2.reset_hotkeys(hwnd);
+                            tier2.sync_bridge(&webview, &settings);
+                            send_toast(&webview, titlebar_opt, "Hotkeys reset to defaults");
+                        }
+                        ipc::IpcCommand::LyricsFetch(force) => {
+                            tier2.spawn_lyrics_fetch(
+                                force,
+                                &webview,
+                                &settings,
+                                &tier2_proxy,
+                                UserEvent::Tier2,
+                            );
+                        }
+                        ipc::IpcCommand::LyricsOffsetDelta(delta) => {
+                            tier2.adjust_lyrics_offset(delta, &webview, &settings);
+                        }
+                        ipc::IpcCommand::StatsRequest => {
+                            tier2.push_stats(&webview);
+                        }
+                        ipc::IpcCommand::MiniToggle => {
+                            tier2.toggle_mini_player(
+                                elwt,
+                                &mut settings,
+                                &app_cfg_path,
+                                &webview,
+                                &tier2_proxy,
+                                UserEvent::Tier2,
+                            );
+                        }
+                        ipc::IpcCommand::MiniModeSet(mode_str) => {
+                            tier2.on_event(
+                                tier2::Tier2Event::MiniIpc(format!("mini:mode:{mode_str}")),
+                                &webview,
+                                &mut settings,
+                                &app_cfg_path,
+                                hwnd,
+                                &tier2_proxy,
+                                UserEvent::Tier2,
+                            );
+                        }
+                        ipc::IpcCommand::MiniReady
+                        | ipc::IpcCommand::MiniDrag
+                        | ipc::IpcCommand::MiniRestore
+                        | ipc::IpcCommand::MiniClose
+                        | ipc::IpcCommand::MiniSeek(_) => {}
                     }
                 }
-                UserEvent::AudioDeviceChanged => {
-                    platform::apply_app_volume(settings.app_volume, settings.app_muted);
-                    let _ = webview.evaluate_script("window.__rmsAudioDeviceChanged?.();");
-                    let retry_proxy = audio_retry_proxy.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(600));
-                        let _ = retry_proxy.send_event(UserEvent::ReapplyAppVolume);
-                        std::thread::sleep(std::time::Duration::from_millis(1000));
-                        let _ = retry_proxy.send_event(UserEvent::ReapplyAppVolume);
-                    });
-                }
+                UserEvent::Audio(audio_ev) => match audio_ev {
+                    AudioEvent::DeviceChanged => {
+                        platform::apply_app_volume(settings.app_volume, settings.app_muted);
+                        let _ = webview.evaluate_script("window.__rmsAudioDeviceChanged?.();");
+                        let retry_proxy = audio_retry_proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(600));
+                            let _ = retry_proxy.send_event(UserEvent::ReapplyAppVolume);
+                            std::thread::sleep(std::time::Duration::from_millis(1000));
+                            let _ = retry_proxy.send_event(UserEvent::ReapplyAppVolume);
+                        });
+                    }
+                    AudioEvent::HeadphonesDisconnected => {
+                        if is_playing {
+                            let _ = webview.evaluate_script("window.__rmsPause?.();");
+                            send_toast(
+                                &webview,
+                                titlebar_opt,
+                                "Headphones disconnected — paused",
+                            );
+                        }
+                    }
+                    AudioEvent::CallDuckStarted => {
+                        if is_playing {
+                            paused_by_call = true;
+                            let _ = webview.evaluate_script("window.__rmsPause?.();");
+                            send_toast(&webview, titlebar_opt, "Paused for call");
+                        }
+                    }
+                    AudioEvent::CallDuckEnded => {
+                        if paused_by_call {
+                            paused_by_call = false;
+                            if !is_playing {
+                                let _ = webview.evaluate_script("window.__rmsPlay?.();");
+                            }
+                        }
+                    }
+                },
                 UserEvent::ReapplyAppVolume => {
                     platform::apply_app_volume(settings.app_volume, settings.app_muted);
+                    tier2.sync_bridge(&webview, &settings);
                 }
                 UserEvent::Taskbar(cmd) => match cmd {
                     TaskbarCommand::Prev => {
+                        tier2.toasts.note_media_control();
                         let _ = webview.evaluate_script(scripts::JS_PREV_TRACK);
                     }
                     TaskbarCommand::PlayPause => {
+                        tier2.toasts.note_media_control();
                         let _ = webview.evaluate_script(scripts::JS_PLAY_PAUSE);
                     }
                     TaskbarCommand::Next => {
+                        tier2.toasts.note_media_control();
                         let _ = webview.evaluate_script(scripts::JS_NEXT_TRACK);
                     }
                     TaskbarCommand::VolDown => {
@@ -1201,7 +1517,157 @@ fn main() {
                             bar.readd_buttons(is_playing, settings.app_volume, settings.app_muted);
                         }
                     }
+                    TaskbarCommand::ThemeChanged => {
+                        win_shell::apply_dark_tray_menu_theme();
+                        win_shell::refresh_jump_list_if_theme_changed(&data_dir);
+                    }
+                    TaskbarCommand::GlobalHotkey(id) => {
+                        if let Some(act) = tier2.handle_global_hotkey(id, &webview) {
+                            match act {
+                                hotkeys::HotkeyAction::MuteToggle => {
+                                    settings.app_muted = !settings.app_muted;
+                                    apply_and_sync_volume(
+                                        &webview,
+                                        titlebar_opt,
+                                        &mut settings,
+                                        &app_cfg_path,
+                                        shield_enabled.get(),
+                                        blocked_count.get(),
+                                        &vol_submenu,
+                                        &item_vol_mute,
+                                        &mut taskbar_bar,
+                                        is_playing,
+                                        window.is_maximized(),
+                                        staged_update.as_ref().map(|u| u.version.as_str()),
+                                        spotdl_available,
+                                        &account_tier,
+                                    );
+                                }
+                                hotkeys::HotkeyAction::VolumeUp => {
+                                    settings.app_volume = (settings.app_volume + 5).min(100);
+                                    settings.app_muted = false;
+                                    apply_and_sync_volume(
+                                        &webview,
+                                        titlebar_opt,
+                                        &mut settings,
+                                        &app_cfg_path,
+                                        shield_enabled.get(),
+                                        blocked_count.get(),
+                                        &vol_submenu,
+                                        &item_vol_mute,
+                                        &mut taskbar_bar,
+                                        is_playing,
+                                        window.is_maximized(),
+                                        staged_update.as_ref().map(|u| u.version.as_str()),
+                                        spotdl_available,
+                                        &account_tier,
+                                    );
+                                }
+                                hotkeys::HotkeyAction::VolumeDown => {
+                                    settings.app_volume = settings.app_volume.saturating_sub(5);
+                                    if settings.app_volume == 0 {
+                                        settings.app_muted = true;
+                                    }
+                                    apply_and_sync_volume(
+                                        &webview,
+                                        titlebar_opt,
+                                        &mut settings,
+                                        &app_cfg_path,
+                                        shield_enabled.get(),
+                                        blocked_count.get(),
+                                        &vol_submenu,
+                                        &item_vol_mute,
+                                        &mut taskbar_bar,
+                                        is_playing,
+                                        window.is_maximized(),
+                                        staged_update.as_ref().map(|u| u.version.as_str()),
+                                        spotdl_available,
+                                        &account_tier,
+                                    );
+                                }
+                                hotkeys::HotkeyAction::ToggleWindow => {
+                                    toggle_window_visibility(&window, &webview, &mut is_hidden);
+                                }
+                                hotkeys::HotkeyAction::ToggleMiniPlayer => {
+                                    tier2.toggle_mini_player(
+                                        elwt,
+                                        &mut settings,
+                                        &app_cfg_path,
+                                        &webview,
+                                        &tier2_proxy,
+                                        UserEvent::Tier2,
+                                    );
+                                }
+                                hotkeys::HotkeyAction::TogglePrivateSession => {
+                                    let now = state::unix_now_secs();
+                                    if settings.is_private_session_active(now) {
+                                        settings.stop_private_session();
+                                        item_private.set_text("Private Session: Off");
+                                    } else {
+                                        settings.start_private_session(now);
+                                        item_private.set_text("Private Session: On (6h)");
+                                    }
+                                    settings.save(&app_cfg_path);
+                                    tier2.update_discord_on_settings(&settings);
+                                    tier2.sync_bridge(&webview, &settings);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 },
+                UserEvent::Tier2(t2_ev) => {
+                    if let tier2::Tier2Event::MiniIpc(ref raw) = t2_ev {
+                        if raw == "mini:restore" {
+                            if is_hidden || !window.is_visible() {
+                                toggle_window_visibility(&window, &webview, &mut is_hidden);
+                            } else {
+                                window.set_minimized(false);
+                                window.set_focus();
+                                let _ = webview.focus();
+                            }
+                            tier2.close_mini_player(&mut settings, &app_cfg_path, &webview);
+                            return;
+                        } else if raw.starts_with("mini:vol_delta:")
+                            && let Ok(ipc::IpcCommand::VolumeDelta(delta)) = raw.parse()
+                        {
+                            let next = (i16::from(settings.app_volume) + delta).clamp(0, 100) as u8;
+                            settings.app_volume = next;
+                            if next > 0 && settings.app_muted {
+                                settings.app_muted = false;
+                            }
+                            apply_and_sync_volume(
+                                &webview,
+                                titlebar_opt,
+                                &mut settings,
+                                &app_cfg_path,
+                                shield_enabled.get(),
+                                blocked_count.get(),
+                                &vol_submenu,
+                                &item_vol_mute,
+                                &mut taskbar_bar,
+                                is_playing,
+                                window.is_maximized(),
+                                staged_update.as_ref().map(|u| u.version.as_str()),
+                                spotdl_available,
+                                &account_tier,
+                            );
+                            return;
+                        }
+                    }
+                    tier2.on_event(
+                        t2_ev,
+                        &webview,
+                        &mut settings,
+                        &app_cfg_path,
+                        hwnd,
+                        &tier2_proxy,
+                        UserEvent::Tier2,
+                    );
+                    if !settings.is_private_session_active(state::unix_now_secs()) {
+                        item_private.set_text("Private Session: Off");
+                    }
+                }
                 UserEvent::TrayClick(TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
@@ -1213,6 +1679,27 @@ fn main() {
                     let id = menu_event.id();
                     if *id == toggle_id {
                         toggle_window_visibility(&window, &webview, &mut is_hidden);
+                    } else if *id == mini_id {
+                        tier2.toggle_mini_player(
+                            elwt,
+                            &mut settings,
+                            &app_cfg_path,
+                            &webview,
+                            &tier2_proxy,
+                            UserEvent::Tier2,
+                        );
+                    } else if *id == private_id {
+                        let now = state::unix_now_secs();
+                        if settings.is_private_session_active(now) {
+                            settings.stop_private_session();
+                            item_private.set_text("Private Session: Off");
+                        } else {
+                            settings.start_private_session(now);
+                            item_private.set_text("Private Session: On (6h)");
+                        }
+                        settings.save(&app_cfg_path);
+                        tier2.update_discord_on_settings(&settings);
+                        tier2.sync_bridge(&webview, &settings);
                     } else if *id == play_pause_id {
                         let _ = webview.evaluate_script(scripts::JS_PLAY_PAUSE);
                     } else if *id == next_id {
@@ -1314,6 +1801,7 @@ fn main() {
                         if let Some(ref update) = staged_update {
                             if updater::apply_staged_update(&update.staged_path, true) {
                                 staged_update = None;
+                                tier2.flush_on_exit();
                                 save_state_and_exit(
                                     &window,
                                     &mut geometry,
@@ -1330,6 +1818,7 @@ fn main() {
                     } else if *id == reload_id {
                         let _ = webview.load_url(scripts::SPOTIFY_URL);
                     } else if *id == quit_id {
+                        tier2.flush_on_exit();
                         save_state_and_exit(
                             &window,
                             &mut geometry,
@@ -1396,6 +1885,8 @@ fn save_state_and_exit(
     if let Some(update) = staged_update {
         let _ = updater::apply_staged_update(&update.staged_path, false);
     }
+
+    log::shutdown();
 
     #[cfg(target_os = "macos")]
     std::process::exit(0);
@@ -1758,8 +2249,11 @@ fn sync_all_views(
 }
 
 fn send_toast(webview: &wry::WebView, bar: Option<&wry::WebView>, msg: &str) {
-    let target = bar.unwrap_or(webview);
-    let _ = target.evaluate_script(&scripts::build_toast_script(msg));
+    let script = scripts::build_toast_script(msg);
+    let _ = webview.evaluate_script(&script);
+    if let Some(b) = bar {
+        let _ = b.evaluate_script(&script);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

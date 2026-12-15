@@ -30,6 +30,7 @@
         spotdlEnabled: true, spotdlAvailable: true, accountTier: 'unknown',
         platformOs: detectOs(), appVersion: ''
     };
+    window.__rmsState = state;
 
     const RUST_EMBLEM =
         '<defs>' +
@@ -415,24 +416,64 @@
                 delete el.__rmsSavedMute;
             });
         }
+        window.__rmsInAdBreak = () => inAdBreak;
         if (!state.nativeMixer && !inAdBreak) {
             const v = Math.max(0, Math.min(1, state.volume / 100));
             trackedMedia.forEach((el) => { if (Math.abs(el.volume - v) > 0.01) el.volume = v; if (el.muted !== state.muted) el.muted = state.muted; });
         }
     };
 
-    const syncPlaybackState = () => {
-        let playing = null;
-        if (navigator.mediaSession?.playbackState === 'playing') playing = true;
-        else if (navigator.mediaSession?.playbackState === 'paused') playing = false;
-        else {
-            const btn = document.querySelector('[data-testid="control-button-playpause"]');
-            if (btn) playing = /pause|pausar|pausieren|pausa|mettre en pause/i.test(btn.getAttribute('aria-label') || '');
+    const detectIsPlaying = () => {
+        if (navigator.mediaSession?.playbackState === 'playing') return true;
+        if (navigator.mediaSession?.playbackState === 'paused') return false;
+        const btn = document.querySelector('[data-testid="control-button-playpause"]');
+        if (btn) return /pause|pausar|pausieren|pausa|mettre en pause/i.test(btn.getAttribute('aria-label') || '');
+        return null;
+    };
+
+    let lastProgressSent = '';
+    const syncPlaybackProgress = () => {
+        if (inAdBreak) {
+            if (lastProgressSent !== 'progress:none') {
+                lastProgressSent = 'progress:none';
+                window.ipc?.postMessage('progress:none');
+            }
+            return;
         }
+        const r = document.querySelector('[data-testid="playback-progressbar"] input[type="range"]');
+        if (!r) {
+            if (lastProgressSent !== 'progress:none') {
+                lastProgressSent = 'progress:none';
+                window.ipc?.postMessage('progress:none');
+            }
+            return;
+        }
+        const min = parseFloat(r.min) || 0;
+        const max = parseFloat(r.max) || 0;
+        const cur = parseFloat(r.value) || 0;
+        if (max <= min) {
+            if (lastProgressSent !== 'progress:none') {
+                lastProgressSent = 'progress:none';
+                window.ipc?.postMessage('progress:none');
+            }
+            return;
+        }
+        const permille = Math.max(0, Math.min(1000, Math.round(((cur - min) / (max - min)) * 1000)));
+        const msg = `progress:${permille}`;
+        if (msg !== lastProgressSent) {
+            lastProgressSent = msg;
+            window.ipc?.postMessage(msg);
+        }
+    };
+
+    const syncPlaybackState = () => {
+        const playing = detectIsPlaying();
         if (playing !== null && playing !== state.playing) {
             state.playing = playing;
             window.ipc?.postMessage(playing ? 'state:playing' : 'state:paused');
         }
+        syncPlaybackProgress();
+        window.__rmsOnTrackTick?.();
     };
 
     // Compact titlebar host (macOS inline bar + cross-platform volume/settings popover)
@@ -476,6 +517,8 @@
                 .spotdl-setup { display:none; flex-direction:column; gap:6px; padding:8px; border-radius:9px; background:rgb(222 114 43 / 0.10); border:1px solid rgb(222 114 43 / 0.25); font-size:11px; color:oklch(0.85 0 0); }
                 .spotdl-setup.open { display:flex; }
                 .sub { font-size:10.5px; color:var(--rms-muted); text-align:center; }
+                .rms-toast { position:fixed; bottom:94px; left:50%; transform:translateX(-50%) translateY(8px); padding:8px 14px; border-radius:999px; background:oklch(0.22 0.012 250 / 0.96); border:1px solid rgb(255 255 255 / 0.14); color:var(--rms-text); font-size:12px; font-weight:600; box-shadow:0 10px 28px rgb(0 0 0 / 0.55); opacity:0; pointer-events:none; transition:opacity 160ms ease, transform 160ms ease; z-index:2147483647; }
+                .rms-toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
                 :focus-visible { outline:2px solid var(--rms-green); outline-offset:2px; }
             </style>
             <div class="titlebar" id="titlebar">
@@ -496,7 +539,13 @@
                 <button class="mute-btn" id="mute-btn">Mute App</button>
                 <div class="pop-sep"></div>
                 <div class="row"><span style="color:var(--rms-muted)">Spotify Tier</span><span id="tier-label" style="font-weight:700">Detecting</span></div>
-                <button class="pop-btn" id="kbd-help-btn"><span>Keyboard Shortcuts</span><span>?</span></button>
+                <button class="pop-btn" id="cmd-open-btn"><span>Command Palette</span><span>Ctrl+K</span></button>
+                <button class="pop-btn" id="lyrics-open-btn"><span>Word-by-Word Lyrics</span><span>Y</span></button>
+                <button class="pop-btn" id="mini-open-btn"><span>Mini Player</span><span>Ctrl+M</span></button>
+                <button class="pop-btn" id="stats-open-btn"><span>Listening Stats &amp; Wrapped</span><span>↗</span></button>
+                <button class="pop-btn" id="priv-toggle-btn"><span>Private Session (6h)</span><span id="priv-state-lbl">Off</span></button>
+                <div class="pop-sep"></div>
+                <button class="pop-btn" id="kbd-help-btn"><span>Keyboard &amp; Hotkeys</span><span>?</span></button>
                 <button class="pop-btn" id="spotdl-toggle-btn"><span>spotdl Downloads</span><span id="spotdl-state-label">Enabled</span></button>
                 <div class="spotdl-setup" id="spotdl-setup-card">
                     <div><strong>spotdl missing in PATH.</strong> Install via <code>pip install spotdl</code> or disable button.</div>
@@ -506,7 +555,8 @@
                 <button class="pop-btn" id="bug-btn"><span>Report Bug (Screenshot)</span><span>↗</span></button>
                 <button class="pop-btn" id="feedback-btn"><span>Request Feature</span><span>↗</span></button>
                 <div class="sub" id="pop-ver-lbl">RustMySpotify</div>
-            </div>`;
+            </div>
+            <div class="rms-toast" id="rms-toast" role="status" aria-live="polite"></div>`;
 
         const $ = (id) => shadow.getElementById(id);
         const pop = $('vol-pop'), volBtn = $('vol-btn'), range = $('vol-range'), popPct = $('pop-pct');
@@ -556,8 +606,13 @@
 
         $('drag-zone').addEventListener('mousedown', (e) => { if (e.button === 0 && e.detail === 1) window.ipc?.postMessage('win:drag'); });
         $('drag-zone').addEventListener('dblclick', (e) => { if (e.button === 0) window.ipc?.postMessage('win:maximize'); });
-        updBtn.addEventListener('click', () => window.ipc?.postMessage('update:apply'));
+        $('upd-btn').addEventListener('click', () => window.ipc?.postMessage('update:apply'));
         shieldBtn.addEventListener('click', () => window.ipc?.postMessage('shield:toggle'));
+        $('cmd-open-btn').addEventListener('click', () => { closePop(false); window.__rmsOpenCommandPalette?.(); });
+        $('lyrics-open-btn').addEventListener('click', () => { closePop(false); window.__rmsToggleLyricsDrawer?.(); });
+        $('mini-open-btn').addEventListener('click', () => { closePop(false); window.ipc?.postMessage('mini:toggle'); });
+        $('stats-open-btn').addEventListener('click', () => { closePop(false); window.__rmsOpenStats?.(); });
+        $('priv-toggle-btn').addEventListener('click', () => { window.ipc?.postMessage('private:toggle'); });
         $('kbd-help-btn').addEventListener('click', () => { closePop(false); window.__rmsToggleShortcutsHelp?.(); });
         $('spotdl-toggle-btn').addEventListener('click', () => window.ipc?.postMessage('spotdl:toggle'));
         $('spotdl-proceed-btn').addEventListener('click', () => {
@@ -601,8 +656,27 @@
             window.ipc?.postMessage(`spotdl:${u}`);
         };
         window.__rmsTriggerBarDownload = window.__rmsTriggerDownload;
+        let toastTimer = null;
+        window.__rmsShowToast = (msg) => {
+            const t = $('rms-toast');
+            if (!t || !msg) return;
+            t.textContent = String(msg);
+            t.classList.add('show');
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+        };
+        window.__rmsUpdatePrivPopLabel = (active, mins) => {
+            const el = $('priv-state-lbl');
+            if (!el) return;
+            el.textContent = active ? `On (${Math.floor(mins / 60)}h ${mins % 60}m)` : 'Off';
+            el.style.color = active ? 'var(--rms-green)' : '';
+        };
         window.__rmsSync = (next) => {
             Object.entries(next || {}).forEach(([k, v]) => { if (v !== undefined) state[k] = v; });
+            if (next && typeof next.toast === 'string' && next.toast) {
+                window.__rmsShowToast(next.toast);
+                delete state.toast;
+            }
             syncDom();
             if (!state.nativeMixer && !inAdBreak) {
                 const v = Math.max(0, Math.min(1, state.volume / 100));
@@ -780,6 +854,8 @@
     };
 
     window.__rmsPlayPause = () => clickBtn(['[data-testid="control-button-playpause"]', '[data-testid="now-playing-bar"] button[aria-label*="Play" i]', '[data-testid="now-playing-bar"] button[aria-label*="Pause" i]']);
+    window.__rmsPause = () => { if (detectIsPlaying() === true) return window.__rmsPlayPause(); return false; };
+    window.__rmsPlay = () => { if (detectIsPlaying() === false) return window.__rmsPlayPause(); return false; };
     window.__rmsNextTrack = () => clickBtn(['[data-testid="control-button-skip-forward"]', '[data-testid="now-playing-bar"] button[aria-label*="Next" i]']);
     window.__rmsPrevTrack = () => clickBtn(['[data-testid="control-button-skip-back"]', '[data-testid="now-playing-bar"] button[aria-label*="Previous" i]']);
     window.__rmsSeekRatio = (rawRatio) => {
@@ -853,16 +929,21 @@
     };
 
     window.addEventListener('keydown', (e) => {
+        if (window.__rmsRecordingHotkey?.(e)) return;
         const k = e.key, low = k.toLowerCase(), mod = e.ctrlKey || (state.platformOs === 'macos' && e.metaKey);
-        if (mod && !e.shiftKey && !e.altKey && (low === 'f' || low === 'k')) { e.preventDefault(); e.stopPropagation(); window.__rmsOpenSearch(); return; }
+        if (mod && !e.shiftKey && !e.altKey && low === 'k') { e.preventDefault(); e.stopPropagation(); (window.__rmsOpenCommandPalette || window.__rmsOpenSearch)(); return; }
+        if (mod && !e.shiftKey && !e.altKey && low === 'f') { e.preventDefault(); e.stopPropagation(); window.__rmsOpenSearch(); return; }
+        if (mod && !e.shiftKey && !e.altKey && low === 'm') { e.preventDefault(); e.stopPropagation(); window.ipc?.postMessage('mini:toggle'); return; }
+        if (mod && e.shiftKey && !e.altKey && low === 'p') { e.preventDefault(); e.stopPropagation(); window.ipc?.postMessage('private:toggle'); return; }
         if (mod && !e.shiftKey && !e.altKey && k === '/') { e.preventDefault(); e.stopPropagation(); window.__rmsToggleShortcutsHelp?.(); return; }
         if ((e.ctrlKey || e.metaKey) && e.shiftKey && (k === 'ArrowUp' || k === 'ArrowDown')) { e.preventDefault(); e.stopPropagation(); window.ipc?.postMessage(`volume_delta:${k === 'ArrowUp' ? 5 : -5}`); return; }
         if ((e.ctrlKey || e.metaKey) && e.shiftKey && low === 'm') { e.preventDefault(); e.stopPropagation(); window.ipc?.postMessage('mute:toggle'); return; }
         if (k === 'Escape') {
-            if (window.__rmsCloseShortcutsHelp?.() || window.__rmsCloseBarPopover?.()) { e.preventDefault(); e.stopPropagation(); return; }
+            if (window.__rmsCloseTier2Overlays?.() || window.__rmsCloseShortcutsHelp?.() || window.__rmsCloseBarPopover?.()) { e.preventDefault(); e.stopPropagation(); return; }
             if (isEditable(e)) { try { getDeepActive()?.blur?.(); } catch (_) {} window.__rmsFocusRegion('main'); }
             return;
         }
+        if (window.__rmsHandleCustomHotkey?.(e, isEditable(e))) return;
         if (k === 'F6' && !e.ctrlKey && !e.metaKey && !e.altKey) {
             e.preventDefault(); e.stopPropagation();
             const order = ['sidebar', 'main', 'player', 'bar'];
@@ -913,7 +994,7 @@
                 s: () => clickBtn(['[data-testid="control-button-shuffle"]', '[data-testid="now-playing-bar"] button[aria-label*="Shuffle" i]']),
                 r: () => clickBtn(['[data-testid="control-button-repeat"]', '[data-testid="now-playing-bar"] button[aria-label*="Repeat" i]']),
                 q: () => clickBtn(['[data-testid="control-button-queue"]', '[data-testid="now-playing-bar"] button[aria-label*="Queue" i]']),
-                y: () => clickBtn(['[data-testid="lyrics-button"]', '[data-testid="now-playing-bar"] button[aria-label*="Lyrics" i]']),
+                y: () => (window.__rmsToggleLyricsDrawer ? window.__rmsToggleLyricsDrawer() : clickBtn(['[data-testid="lyrics-button"]', '[data-testid="now-playing-bar"] button[aria-label*="Lyrics" i]'])),
                 v: () => clickBtn(['[data-testid="control-button-npv"]', 'button[aria-label*="Now Playing" i]']),
                 d: () => window.__rmsTriggerDownload?.(),
                 b: () => window.ipc?.postMessage('shield:toggle'),
@@ -975,6 +1056,9 @@
             }
             scheduleSync();
         }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'src', 'srcset'] });
+        setInterval(() => {
+            if (state.playing) syncPlaybackProgress();
+        }, 1000);
         window.addEventListener('popstate', () => { syncDom(); setTimeout(syncDom, 150); });
     };
 

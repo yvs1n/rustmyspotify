@@ -1,40 +1,40 @@
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskbarCommand {
-    Prev,
-    PlayPause,
-    Next,
-    VolDown,
-    VolMute,
-    VolUp,
-    Reinit,
+pub enum AudioEvent {
+    DeviceChanged,
+    HeadphonesDisconnected,
+    CallDuckStarted,
+    CallDuckEnded,
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::TaskbarCommand;
-    use crate::icon::{MediaGlyph, generate_media_glyph_rgba};
-    use std::collections::HashSet;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use super::AudioEvent;
+    use crate::win_shell::{
+        APP_DISPLAY_NAME, APP_USER_MODEL_ID, JUMP_COMMAND_MSG_NAME, TaskbarCommand,
+        jump_command_to_wparam, to_wide,
+    };
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_EnumeratorName;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
-        PROPERTYKEY, WPARAM,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, PROPERTYKEY, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eMultimedia, eRender,
+        DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, Handset, Headphones, Headset,
+        IAudioSessionControl2, IAudioSessionManager2, IAudioVolumeDuckNotification,
+        IAudioVolumeDuckNotification_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+        IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
+        PKEY_AudioEndpoint_FormFactor, eMultimedia, eRender,
     };
-    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
     use windows::Win32::System::Com::{
         CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree,
+        CoTaskMemFree, CoUninitialize, STGM_READ,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -43,56 +43,27 @@ mod imp {
     use windows::Win32::System::Registry::{
         HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
     };
-    use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, GetCurrentProcessId, INFINITE, SetEvent, WaitForSingleObject,
+    };
+    use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
     use windows::Win32::UI::Shell::PropertiesSystem::{
         IPropertyStore, SHGetPropertyStoreForWindow,
     };
     use windows::Win32::UI::Shell::{
         FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-        IShellItem, ITaskbarList3, SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify,
-        SHCreateItemFromParsingName, SIGDN_FILESYSPATH, SetCurrentProcessExplicitAppUserModelID,
-        ShellExecuteW, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_ENABLED, THBN_CLICKED, THUMBBUTTON,
-        TaskbarList,
+        IShellItem, SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify, SHCreateItemFromParsingName,
+        SIGDN_FILESYSPATH, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, CreateIcon, DestroyIcon, EnumWindows, GWLP_WNDPROC, GetPropW, HICON,
-        ICON_BIG, ICON_SMALL, IsIconic, RegisterWindowMessageW, SW_RESTORE, SW_SHOW, SendMessageW,
-        SetForegroundWindow, SetPropW, SetWindowLongPtrW, ShowWindow, WM_COMMAND, WM_SETICON,
-        WNDPROC,
+        AllowSetForegroundWindow, CreateIcon, EnumWindows, GetPropW, GetWindowThreadProcessId,
+        HICON, ICON_BIG, ICON_SMALL, IsIconic, PostMessageW, RegisterWindowMessageW, SW_RESTORE,
+        SW_SHOW, SendMessageW, SetForegroundWindow, SetPropW, ShowWindow, WM_SETICON,
     };
-    use windows::core::{BOOL, GUID, Interface, PCWSTR};
+    use windows::core::{BOOL, GUID, Interface, PCWSTR, implement};
 
     const MUTEX_NAME: &str = "Local\\RustMySpotify_SingleInstance_v1";
     const WINDOW_PROP_NAME: &str = "RustMySpotify_MainWindow";
-
-    const THUMB_ID_PREV: u32 = 1001;
-    const THUMB_ID_PLAY_PAUSE: u32 = 1002;
-    const THUMB_ID_NEXT: u32 = 1003;
-    const THUMB_ID_VOL_DOWN: u32 = 1004;
-    const THUMB_ID_VOL_MUTE: u32 = 1005;
-    const THUMB_ID_VOL_UP: u32 = 1006;
-
-    struct HookState {
-        prev_wndproc: WNDPROC,
-        taskbar_created_msg: u32,
-        callback: Box<dyn Fn(TaskbarCommand) + Send + Sync>,
-    }
-
-    static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn write_tooltip(buf: &mut [u16; 260], tip: &str) {
-        buf.fill(0);
-        for (dst, src) in buf.iter_mut().zip(tip.encode_utf16()).take(259) {
-            *dst = src;
-        }
-    }
 
     fn create_hicon_from_rgba(rgba: &[u8], size: i32) -> Option<HICON> {
         let pixel_count = (size * size) as usize;
@@ -126,21 +97,57 @@ mod imp {
         }
     }
 
-    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    pub fn acquire_single_instance(
+        jump_cmd: Option<TaskbarCommand>,
+    ) -> Option<SingleInstanceGuard> {
         let wide_name = to_wide(MUTEX_NAME);
         unsafe {
             let handle = CreateMutexW(None, false, PCWSTR(wide_name.as_ptr())).ok()?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);
-                focus_existing_window();
+                if let Some(cmd) = jump_cmd {
+                    forward_jump_command(cmd);
+                } else {
+                    focus_existing_window();
+                }
                 return None;
             }
             Some(SingleInstanceGuard { handle })
         }
     }
 
-    const APP_USER_MODEL_ID: &str = "RustMySpotify.Desktop";
-    const APP_DISPLAY_NAME: &str = "RustMySpotify";
+    fn find_existing_window() -> Option<HWND> {
+        let mut found = HWND::default();
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_windows_cb),
+                LPARAM(&mut found as *mut HWND as isize),
+            );
+        }
+        (!found.is_invalid() && !found.0.is_null()).then_some(found)
+    }
+
+    fn forward_jump_command(cmd: TaskbarCommand) {
+        let Some(wp) = jump_command_to_wparam(cmd) else {
+            return;
+        };
+        let Some(target) = find_existing_window() else {
+            return;
+        };
+        let msg_name = to_wide(JUMP_COMMAND_MSG_NAME);
+        unsafe {
+            let msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
+            if msg == 0 {
+                return;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(target, Some(&mut pid));
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+            let _ = PostMessageW(Some(target), msg, WPARAM(wp), LPARAM(0));
+        }
+    }
 
     const PKEY_APPUSERMODEL_RELAUNCH_COMMAND: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
@@ -285,13 +292,8 @@ mod imp {
     }
 
     fn focus_existing_window() {
-        let mut found = HWND::default();
-        unsafe {
-            let _ = EnumWindows(
-                Some(enum_windows_cb),
-                LPARAM(&mut found as *mut HWND as isize),
-            );
-            if !found.is_invalid() && !found.0.is_null() {
+        if let Some(found) = find_existing_window() {
+            unsafe {
                 if IsIconic(found).as_bool() {
                     let _ = ShowWindow(found, SW_RESTORE);
                 } else {
@@ -475,247 +477,6 @@ mod imp {
             .is_ok()
     }
 
-    unsafe extern "system" fn subclass_wndproc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if let Some(state) = HOOK_STATE.get() {
-            if msg == WM_COMMAND {
-                let hi = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                let lo = (wparam.0 & 0xFFFF) as u32;
-                if hi == THBN_CLICKED {
-                    match lo {
-                        THUMB_ID_PREV => (state.callback)(TaskbarCommand::Prev),
-                        THUMB_ID_PLAY_PAUSE => (state.callback)(TaskbarCommand::PlayPause),
-                        THUMB_ID_NEXT => (state.callback)(TaskbarCommand::Next),
-                        THUMB_ID_VOL_DOWN => (state.callback)(TaskbarCommand::VolDown),
-                        THUMB_ID_VOL_MUTE => (state.callback)(TaskbarCommand::VolMute),
-                        THUMB_ID_VOL_UP => (state.callback)(TaskbarCommand::VolUp),
-                        _ => {}
-                    }
-                    return LRESULT(0);
-                }
-            } else if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                (state.callback)(TaskbarCommand::Reinit);
-            }
-
-            return unsafe { CallWindowProcW(state.prev_wndproc, hwnd, msg, wparam, lparam) };
-        }
-        LRESULT(0)
-    }
-
-    pub fn install_taskbar_hook<F>(hwnd_raw: isize, on_command: F)
-    where
-        F: Fn(TaskbarCommand) + Send + Sync + 'static,
-    {
-        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-        let msg_name = to_wide("TaskbarButtonCreated");
-        unsafe {
-            let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
-            let prev =
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_wndproc as *const () as isize);
-            let prev_wndproc: WNDPROC = if prev != 0 {
-                Some(std::mem::transmute::<
-                    isize,
-                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-                >(prev))
-            } else {
-                None
-            };
-            let _ = HOOK_STATE.set(HookState {
-                prev_wndproc,
-                taskbar_created_msg,
-                callback: Box::new(on_command),
-            });
-        }
-    }
-
-    pub struct TaskbarMediaBar {
-        hwnd: HWND,
-        taskbar: ITaskbarList3,
-        icon_prev: HICON,
-        icon_play: HICON,
-        icon_pause: HICON,
-        icon_next: HICON,
-        icon_vol_down: HICON,
-        icon_vol_mute: HICON,
-        icon_vol_unmuted: HICON,
-        icon_vol_up: HICON,
-        buttons_added: bool,
-    }
-
-    impl TaskbarMediaBar {
-        pub fn new(hwnd_raw: isize) -> Option<Self> {
-            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-            let taskbar: ITaskbarList3 =
-                unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()? };
-            unsafe {
-                taskbar.HrInit().ok()?;
-            }
-
-            let icon_prev =
-                create_hicon_from_rgba(&generate_media_glyph_rgba(MediaGlyph::Previous, 32), 32)?;
-            let icon_play =
-                create_hicon_from_rgba(&generate_media_glyph_rgba(MediaGlyph::Play, 32), 32)?;
-            let icon_pause =
-                create_hicon_from_rgba(&generate_media_glyph_rgba(MediaGlyph::Pause, 32), 32)?;
-            let icon_next =
-                create_hicon_from_rgba(&generate_media_glyph_rgba(MediaGlyph::Next, 32), 32)?;
-            let icon_vol_down =
-                create_hicon_from_rgba(&generate_media_glyph_rgba(MediaGlyph::VolumeDown, 32), 32)?;
-            let icon_vol_mute =
-                create_hicon_from_rgba(&generate_media_glyph_rgba(MediaGlyph::VolumeMute, 32), 32)?;
-            let icon_vol_unmuted = create_hicon_from_rgba(
-                &generate_media_glyph_rgba(MediaGlyph::VolumeUnmuted, 32),
-                32,
-            )?;
-            let icon_vol_up =
-                create_hicon_from_rgba(&generate_media_glyph_rgba(MediaGlyph::VolumeUp, 32), 32)?;
-
-            Some(Self {
-                hwnd,
-                taskbar,
-                icon_prev,
-                icon_play,
-                icon_pause,
-                icon_next,
-                icon_vol_down,
-                icon_vol_mute,
-                icon_vol_unmuted,
-                icon_vol_up,
-                buttons_added: false,
-            })
-        }
-
-        pub fn ensure_buttons(&mut self, is_playing: bool, volume: u8, muted: bool) {
-            let buttons = self.build_buttons(is_playing, volume, muted);
-            unsafe {
-                if !self.buttons_added {
-                    if self.taskbar.ThumbBarAddButtons(self.hwnd, &buttons).is_ok() {
-                        self.buttons_added = true;
-                    }
-                } else {
-                    let _ = self.taskbar.ThumbBarUpdateButtons(self.hwnd, &buttons);
-                }
-            }
-        }
-
-        pub fn readd_buttons(&mut self, is_playing: bool, volume: u8, muted: bool) {
-            self.buttons_added = false;
-            self.ensure_buttons(is_playing, volume, muted);
-        }
-
-        pub fn update_state(&mut self, is_playing: bool, volume: u8, muted: bool) {
-            if !self.buttons_added {
-                self.ensure_buttons(is_playing, volume, muted);
-                return;
-            }
-            let buttons = self.build_buttons(is_playing, volume, muted);
-            unsafe {
-                let _ = self.taskbar.ThumbBarUpdateButtons(self.hwnd, &buttons);
-            }
-        }
-
-        fn build_buttons(&self, is_playing: bool, volume: u8, muted: bool) -> [THUMBBUTTON; 6] {
-            let mut prev = THUMBBUTTON {
-                dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
-                iId: THUMB_ID_PREV,
-                hIcon: self.icon_prev,
-                dwFlags: THBF_ENABLED,
-                ..Default::default()
-            };
-            write_tooltip(&mut prev.szTip, "Previous");
-
-            let play_pause = self.play_pause_button(is_playing);
-
-            let mut next = THUMBBUTTON {
-                dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
-                iId: THUMB_ID_NEXT,
-                hIcon: self.icon_next,
-                dwFlags: THBF_ENABLED,
-                ..Default::default()
-            };
-            write_tooltip(&mut next.szTip, "Next");
-
-            let vol_label = if muted {
-                "Muted".to_string()
-            } else {
-                format!("{volume}%")
-            };
-
-            let mut vol_down = THUMBBUTTON {
-                dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
-                iId: THUMB_ID_VOL_DOWN,
-                hIcon: self.icon_vol_down,
-                dwFlags: THBF_ENABLED,
-                ..Default::default()
-            };
-            write_tooltip(&mut vol_down.szTip, &format!("Volume Down ({vol_label})"));
-
-            let mut vol_mute = THUMBBUTTON {
-                dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
-                iId: THUMB_ID_VOL_MUTE,
-                hIcon: if muted {
-                    self.icon_vol_mute
-                } else {
-                    self.icon_vol_unmuted
-                },
-                dwFlags: THBF_ENABLED,
-                ..Default::default()
-            };
-            let mute_tip = if muted {
-                "Unmute App (Muted)".to_string()
-            } else {
-                format!("Mute App ({volume}%)")
-            };
-            write_tooltip(&mut vol_mute.szTip, &mute_tip);
-
-            let mut vol_up = THUMBBUTTON {
-                dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
-                iId: THUMB_ID_VOL_UP,
-                hIcon: self.icon_vol_up,
-                dwFlags: THBF_ENABLED,
-                ..Default::default()
-            };
-            write_tooltip(&mut vol_up.szTip, &format!("Volume Up ({vol_label})"));
-
-            [prev, play_pause, next, vol_down, vol_mute, vol_up]
-        }
-
-        fn play_pause_button(&self, is_playing: bool) -> THUMBBUTTON {
-            let mut btn = THUMBBUTTON {
-                dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
-                iId: THUMB_ID_PLAY_PAUSE,
-                hIcon: if is_playing {
-                    self.icon_pause
-                } else {
-                    self.icon_play
-                },
-                dwFlags: THBF_ENABLED,
-                ..Default::default()
-            };
-            write_tooltip(&mut btn.szTip, if is_playing { "Pause" } else { "Play" });
-            btn
-        }
-    }
-
-    impl Drop for TaskbarMediaBar {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = DestroyIcon(self.icon_prev);
-                let _ = DestroyIcon(self.icon_play);
-                let _ = DestroyIcon(self.icon_pause);
-                let _ = DestroyIcon(self.icon_next);
-                let _ = DestroyIcon(self.icon_vol_down);
-                let _ = DestroyIcon(self.icon_vol_mute);
-                let _ = DestroyIcon(self.icon_vol_unmuted);
-                let _ = DestroyIcon(self.icon_vol_up);
-            }
-        }
-    }
-
     /// Collects the current PID and all descendant process PIDs (WebView2 spawns
     /// audio playback inside child `msedgewebview2.exe` processes).
     fn collect_process_tree_pids() -> HashSet<u32> {
@@ -843,36 +604,350 @@ mod imp {
         id
     }
 
-    /// Watches the Windows default multimedia render endpoint (e.g. connecting or
-    /// disconnecting Bluetooth headphones) and invokes `on_change` whenever it switches.
-    pub fn start_audio_device_watcher<F: Fn() + Send + 'static>(on_change: F) {
+    #[derive(Debug)]
+    enum RawAudioMsg {
+        DefaultChanged(String),
+        StateChanged(String, bool),
+        CallStarted,
+        CallEnded,
+    }
+
+    struct AudioQueue {
+        wake: HANDLE,
+        items: Mutex<VecDeque<RawAudioMsg>>,
+    }
+
+    impl AudioQueue {
+        fn new() -> Option<Self> {
+            let wake = unsafe { CreateEventW(None, false, false, None).ok()? };
+            Some(Self {
+                wake,
+                items: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn push(&self, item: RawAudioMsg) {
+            {
+                let mut guard = match self.items.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                guard.push_back(item);
+            }
+            unsafe {
+                let _ = SetEvent(self.wake);
+            }
+        }
+
+        fn take_all(&self) -> VecDeque<RawAudioMsg> {
+            let mut guard = match self.items.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            std::mem::take(&mut *guard)
+        }
+    }
+
+    impl Drop for AudioQueue {
+        fn drop(&mut self) {
+            if !self.wake.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.wake);
+                }
+            }
+        }
+    }
+
+    #[implement(IMMNotificationClient)]
+    struct DeviceClient {
+        queue: Arc<AudioQueue>,
+    }
+
+    impl IMMNotificationClient_Impl for DeviceClient_Impl {
+        fn OnDeviceStateChanged(
+            &self,
+            pwstrdeviceid: &windows::core::PCWSTR,
+            dwnewstate: DEVICE_STATE,
+        ) -> windows::core::Result<()> {
+            if !pwstrdeviceid.is_null()
+                && let Ok(id) = unsafe { pwstrdeviceid.to_string() }
+            {
+                self.queue.push(RawAudioMsg::StateChanged(
+                    id,
+                    dwnewstate == DEVICE_STATE_ACTIVE,
+                ));
+            }
+            Ok(())
+        }
+
+        fn OnDeviceAdded(
+            &self,
+            _pwstrdeviceid: &windows::core::PCWSTR,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(
+            &self,
+            pwstrdeviceid: &windows::core::PCWSTR,
+        ) -> windows::core::Result<()> {
+            if !pwstrdeviceid.is_null()
+                && let Ok(id) = unsafe { pwstrdeviceid.to_string() }
+            {
+                self.queue.push(RawAudioMsg::StateChanged(id, false));
+            }
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(
+            &self,
+            flow: EDataFlow,
+            role: ERole,
+            pwstrdefaultdeviceid: &windows::core::PCWSTR,
+        ) -> windows::core::Result<()> {
+            if flow == eRender && role == eMultimedia {
+                let id = if pwstrdefaultdeviceid.is_null() {
+                    String::new()
+                } else {
+                    unsafe { pwstrdefaultdeviceid.to_string() }.unwrap_or_default()
+                };
+                self.queue.push(RawAudioMsg::DefaultChanged(id));
+            }
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(
+            &self,
+            _pwstrdeviceid: &windows::core::PCWSTR,
+            _key: &PROPERTYKEY,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[implement(IAudioVolumeDuckNotification)]
+    struct DuckClient {
+        queue: Arc<AudioQueue>,
+    }
+
+    impl IAudioVolumeDuckNotification_Impl for DuckClient_Impl {
+        fn OnVolumeDuckNotification(
+            &self,
+            _sessionid: &windows::core::PCWSTR,
+            _countcommunicationsessions: u32,
+        ) -> windows::core::Result<()> {
+            self.queue.push(RawAudioMsg::CallStarted);
+            Ok(())
+        }
+
+        fn OnVolumeUnduckNotification(
+            &self,
+            _sessionid: &windows::core::PCWSTR,
+        ) -> windows::core::Result<()> {
+            self.queue.push(RawAudioMsg::CallEnded);
+            Ok(())
+        }
+    }
+
+    unsafe fn is_personal_endpoint(
+        enumerator: &IMMDeviceEnumerator,
+        cache: &mut HashMap<String, bool>,
+        id: &str,
+    ) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        if let Some(&cached) = cache.get(id) {
+            return cached;
+        }
+
+        let mut personal = false;
+        let id_w = to_wide(id);
+        if let Ok(dev) = unsafe { enumerator.GetDevice(PCWSTR(id_w.as_ptr())) }
+            && let Ok(props) = unsafe { dev.OpenPropertyStore(STGM_READ) }
+        {
+            if let Ok(mut pv) = unsafe { props.GetValue(&PKEY_AudioEndpoint_FormFactor) } {
+                unsafe {
+                    if pv.Anonymous.Anonymous.vt == VT_UI4 {
+                        let ff = pv.Anonymous.Anonymous.Anonymous.ulVal as i32;
+                        personal = ff == Headphones.0 || ff == Headset.0 || ff == Handset.0;
+                    }
+                    let _ = PropVariantClear(&mut pv);
+                }
+            }
+            if !personal && let Ok(mut pv) = unsafe { props.GetValue(&PKEY_Device_EnumeratorName) }
+            {
+                unsafe {
+                    if pv.Anonymous.Anonymous.vt == VT_LPWSTR
+                        && !pv.Anonymous.Anonymous.Anonymous.pwszVal.is_null()
+                        && let Ok(enum_name) = pv.Anonymous.Anonymous.Anonymous.pwszVal.to_string()
+                    {
+                        personal = enum_name.to_ascii_uppercase().starts_with("BTH");
+                    }
+                    let _ = PropVariantClear(&mut pv);
+                }
+            }
+        }
+        cache.insert(id.to_string(), personal);
+        personal
+    }
+
+    struct DuckSubscription {
+        sessions: IAudioSessionManager2,
+        session_control: Option<IAudioSessionControl2>,
+        client: IAudioVolumeDuckNotification,
+    }
+
+    impl Drop for DuckSubscription {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.sessions.UnregisterDuckNotification(&self.client);
+                if let Some(ref ctrl) = self.session_control {
+                    let _ = ctrl.SetDuckingPreference(false);
+                }
+            }
+        }
+    }
+
+    unsafe fn register_duck_on_device(
+        enumerator: &IMMDeviceEnumerator,
+        device_id: &str,
+        duck_client: &IAudioVolumeDuckNotification,
+    ) -> Option<DuckSubscription> {
+        if device_id.is_empty() {
+            return None;
+        }
+        let id_w = to_wide(device_id);
+        let dev = unsafe { enumerator.GetDevice(PCWSTR(id_w.as_ptr())) }.ok()?;
+        let sessions: IAudioSessionManager2 = unsafe { dev.Activate(CLSCTX_ALL, None) }.ok()?;
+
+        let mut session_control: Option<IAudioSessionControl2> = None;
+        let mut session_id_pwstr = windows::core::PWSTR::null();
+
+        if let Ok(ctrl) = unsafe { sessions.GetAudioSessionControl(None, 0) }
+            && let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>()
+        {
+            let _ = unsafe { ctrl2.SetDuckingPreference(true) };
+            if let Ok(sid) = unsafe { ctrl2.GetSessionInstanceIdentifier() } {
+                session_id_pwstr = sid;
+            }
+            session_control = Some(ctrl2);
+        }
+
+        let reg =
+            unsafe { sessions.RegisterDuckNotification(PCWSTR(session_id_pwstr.0), duck_client) };
+        if !session_id_pwstr.is_null() {
+            unsafe { CoTaskMemFree(Some(session_id_pwstr.0.cast())) };
+        }
+        if let Err(e) = reg {
+            crate::log::warn(
+                "audiofocus",
+                &format!("call ducking notification unavailable: {e}"),
+            );
+            return None;
+        }
+
+        Some(DuckSubscription {
+            sessions,
+            session_control,
+            client: duck_client.clone(),
+        })
+    }
+
+    /// Event-driven Windows audio watcher via `IMMNotificationClient` and
+    /// `IAudioVolumeDuckNotification`:
+    /// - Re-applies per-app volume and WebView2 output routing on endpoint switch
+    /// - Detects personal headphone/Bluetooth disconnects for auto-pause
+    /// - Handles Teams/Discord/Zoom call ducking without Windows double-ducking
+    pub fn start_audio_device_watcher<F: Fn(AudioEvent) + Send + 'static>(on_event: F) {
         let _ = std::thread::Builder::new()
             .name("rms-audio-watcher".to_string())
             .spawn(move || unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let co = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
                     &MMDeviceEnumerator,
                     None,
                     CLSCTX_ALL,
                 ) else {
+                    crate::log::warn("audiofocus", "MMDeviceEnumerator unavailable");
+                    if co.is_ok() {
+                        CoUninitialize();
+                    }
+                    return;
+                };
+                let Some(queue) = AudioQueue::new().map(Arc::new) else {
                     return;
                 };
 
-                let mut last_id = default_render_endpoint_id(&enumerator);
+                let device_client: IMMNotificationClient = DeviceClient {
+                    queue: Arc::clone(&queue),
+                }
+                .into();
+                let duck_client: IAudioVolumeDuckNotification = DuckClient {
+                    queue: Arc::clone(&queue),
+                }
+                .into();
+
+                if let Err(e) = enumerator.RegisterEndpointNotificationCallback(&device_client) {
+                    crate::log::warn(
+                        "audiofocus",
+                        &format!("RegisterEndpointNotificationCallback failed: {e}"),
+                    );
+                    return;
+                }
+
+                let mut personal_cache: HashMap<String, bool> = HashMap::new();
+                let mut default_id = default_render_endpoint_id(&enumerator).unwrap_or_default();
+                let _ = is_personal_endpoint(&enumerator, &mut personal_cache, &default_id);
+                let mut duck_sub = register_duck_on_device(&enumerator, &default_id, &duck_client);
+                let mut last_unplugged: Option<String> = None;
+
                 loop {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    let Some(current_id) = default_render_endpoint_id(&enumerator) else {
-                        continue;
-                    };
-                    match last_id.as_deref() {
-                        Some(prev) if prev != current_id => {
-                            last_id = Some(current_id);
-                            on_change();
+                    WaitForSingleObject(queue.wake, INFINITE);
+                    for msg in queue.take_all() {
+                        match msg {
+                            RawAudioMsg::StateChanged(id, active) => {
+                                if !active
+                                    && id == default_id
+                                    && is_personal_endpoint(&enumerator, &mut personal_cache, &id)
+                                    && last_unplugged.as_deref() != Some(id.as_str())
+                                {
+                                    last_unplugged = Some(id);
+                                    on_event(AudioEvent::HeadphonesDisconnected);
+                                } else if active && last_unplugged.as_deref() == Some(id.as_str()) {
+                                    last_unplugged = None;
+                                }
+                            }
+                            RawAudioMsg::DefaultChanged(new_id) => {
+                                if new_id == default_id {
+                                    continue;
+                                }
+                                let prev_personal = !default_id.is_empty()
+                                    && is_personal_endpoint(
+                                        &enumerator,
+                                        &mut personal_cache,
+                                        &default_id,
+                                    );
+                                let next_personal =
+                                    is_personal_endpoint(&enumerator, &mut personal_cache, &new_id);
+                                if prev_personal
+                                    && !next_personal
+                                    && last_unplugged.as_deref() != Some(default_id.as_str())
+                                {
+                                    last_unplugged = Some(default_id.clone());
+                                    on_event(AudioEvent::HeadphonesDisconnected);
+                                } else if next_personal {
+                                    last_unplugged = None;
+                                }
+                                default_id = new_id;
+                                on_event(AudioEvent::DeviceChanged);
+                                drop(duck_sub.take());
+                                duck_sub =
+                                    register_duck_on_device(&enumerator, &default_id, &duck_client);
+                            }
+                            RawAudioMsg::CallStarted => on_event(AudioEvent::CallDuckStarted),
+                            RawAudioMsg::CallEnded => on_event(AudioEvent::CallDuckEnded),
                         }
-                        None => {
-                            last_id = Some(current_id);
-                        }
-                        _ => {}
                     }
                 }
             });
@@ -881,19 +956,14 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
+    use super::AudioEvent;
+    use crate::win_shell::TaskbarCommand;
+
     pub struct SingleInstanceGuard;
-    pub struct TaskbarMediaBar;
 
-    impl TaskbarMediaBar {
-        pub fn new(_hwnd_raw: isize) -> Option<Self> {
-            None
-        }
-        pub fn ensure_buttons(&mut self, _is_playing: bool, _volume: u8, _muted: bool) {}
-        pub fn readd_buttons(&mut self, _is_playing: bool, _volume: u8, _muted: bool) {}
-        pub fn update_state(&mut self, _is_playing: bool, _volume: u8, _muted: bool) {}
-    }
-
-    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    pub fn acquire_single_instance(
+        _jump_cmd: Option<TaskbarCommand>,
+    ) -> Option<SingleInstanceGuard> {
         Some(SingleInstanceGuard)
     }
 
@@ -903,7 +973,7 @@ mod imp {
         false
     }
 
-    pub fn start_audio_device_watcher<F: Fn() + Send + 'static>(_on_change: F) {}
+    pub fn start_audio_device_watcher<F: Fn(AudioEvent) + Send + 'static>(_on_event: F) {}
 
     #[cfg(target_os = "macos")]
     pub fn configure_macos_unified_toolbar(ns_window: *mut core::ffi::c_void) {
@@ -1204,22 +1274,63 @@ pub fn sanitize_spotify_media_url(raw: &str) -> Option<String> {
     Some(format!("https://open.spotify.com/{kind}/{id}"))
 }
 
+pub fn parse_jump_command_arg<I, S>(args: I) -> Option<crate::win_shell::TaskbarCommand>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg.as_ref().eq_ignore_ascii_case("--command") {
+            let val = iter.next()?;
+            return match val.as_ref().to_ascii_lowercase().as_str() {
+                "play-pause" => Some(crate::win_shell::TaskbarCommand::PlayPause),
+                "next" => Some(crate::win_shell::TaskbarCommand::Next),
+                "previous" | "prev" => Some(crate::win_shell::TaskbarCommand::Prev),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 pub use imp::{
-    TaskbarMediaBar, acquire_single_instance, apply_app_volume,
-    capture_window_screenshot_to_clipboard, launch_spotdl_in_cmd, open_external_url,
-    open_path_in_default_app, pick_download_folder, set_app_user_model_id,
-    start_audio_device_watcher,
+    acquire_single_instance, apply_app_volume, capture_window_screenshot_to_clipboard,
+    launch_spotdl_in_cmd, open_external_url, open_path_in_default_app, pick_download_folder,
+    set_app_user_model_id, start_audio_device_watcher,
 };
 
 #[cfg(target_os = "windows")]
-pub use imp::{apply_dark_titlebar, install_taskbar_hook, tag_main_window};
+pub use imp::{apply_dark_titlebar, tag_main_window};
 
 #[cfg(target_os = "macos")]
 pub use imp::configure_macos_unified_toolbar;
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_spotify_media_url;
+    use super::{parse_jump_command_arg, sanitize_spotify_media_url};
+    use crate::win_shell::TaskbarCommand;
+
+    #[test]
+    fn parses_jump_list_command_cli_args() {
+        assert_eq!(
+            parse_jump_command_arg(["rustmyspotify.exe", "--command", "play-pause"]),
+            Some(TaskbarCommand::PlayPause)
+        );
+        assert_eq!(
+            parse_jump_command_arg(["rustmyspotify.exe", "--command", "next"]),
+            Some(TaskbarCommand::Next)
+        );
+        assert_eq!(
+            parse_jump_command_arg(["rustmyspotify.exe", "--command", "previous"]),
+            Some(TaskbarCommand::Prev)
+        );
+        assert_eq!(
+            parse_jump_command_arg(["rustmyspotify.exe", "--command", "unknown"]),
+            None
+        );
+        assert_eq!(parse_jump_command_arg(["rustmyspotify.exe"]), None);
+    }
 
     #[test]
     fn sanitizes_spotify_media_urls_safely() {

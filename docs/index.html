@@ -103,6 +103,8 @@
         <a href="#views">Views</a>
         <a href="#controls">Controls</a>
         <a href="#downloads">Downloads</a>
+        <a href="#changelog">Changelog</a>
+        <a href="#faq">FAQ</a>
         <a href="#feedback">Feedback</a>
         <a href="https://github.com/yvs1n/rustmyspotify" target="_blank" rel="noopener noreferrer">Source</a>
       </nav>
@@ -740,7 +742,7 @@
             </div>
 
             <div class="release-cmd-row">
-              <code id="releaseVerifyCmd">certutil -hashfile rustmyspotify.exe SHA256</code>
+              <code id="releaseVerifyCmd">scoop bucket add rustmyspotify https://github.com/yvs1n/rustmyspotify &amp;&amp; scoop install rustmyspotify</code>
               <button type="button" class="icon-btn" id="copyCmdBtn" aria-label="Copy verification command" title="Copy command">
                 <svg class="blur-swap" data-copy-idle width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="9" y="9" width="13" height="13" rx="2"></rect>
@@ -773,11 +775,28 @@
       </div>
     </section>
 
+    <!-- Section 05B: 4 / 8 Single-Source Changelog -->
+    <section class="section-band" id="changelog">
+      <div class="grid-12">
+        <div class="rail-sticky">
+          <span class="col-index">06 / Release History</span>
+          <h2 class="section-heading">What changed across releases.</h2>
+          <p class="section-copy">
+            Compiled directly from <code>CHANGELOG.md</code> in the repository.
+          </p>
+        </div>
+
+        <div class="work-span-8">
+          <div class="changelog-stack" id="changelogFeed"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- Section 04: 4 / 8 FAQ -->
     <section class="section-band" id="faq">
       <div class="grid-12">
         <div class="rail-sticky">
-          <span class="col-index">06 / Verification Notes</span>
+          <span class="col-index">07 / Verification Notes</span>
           <h2 class="section-heading">Things worth knowing before installing.</h2>
         </div>
 
@@ -826,7 +845,7 @@
     <section class="section-band" id="feedback">
       <div class="grid-12">
         <div class="rail-sticky">
-          <span class="col-index">07 / Feedback &amp; Roadmap</span>
+          <span class="col-index">08 / Feedback &amp; Roadmap</span>
           <h2 class="section-heading">Missing something or spotted a bug?</h2>
           <p class="section-copy">
             Pick a template below, add a quick note, and open it pre-filled on GitHub Issues—same workflow built into the desktop app’s settings menu.
@@ -867,7 +886,7 @@
           <span class="brand-name">RustMySpotify</span>
           <span class="version-pill tabular" data-latest-version>v0.3.5</span>
         </div>
-        <p class="footer-note">Built by <a href="https://yassinr.me" target="_blank" rel="noopener noreferrer" style="text-decoration: underline; text-underline-offset: 3px; color: var(--ink-secondary);">yassinr.me</a> under MIT. Not affiliated with Spotify AB.</p>
+        <p class="footer-note">Built by <a href="https://yassinr.me" target="_blank" rel="noopener noreferrer" style="text-decoration: underline; text-underline-offset: 3px; color: var(--ink-secondary);">yassinr.me</a> under MIT. Not affiliated with Spotify AB. This product includes software designs developed by <a href="https://github.com/shadesofdeath/ShadeTube" target="_blank" rel="noopener noreferrer" style="text-decoration: underline; text-underline-offset: 3px; color: var(--ink-secondary);">shadesofdeath</a> (BSD 4-Clause).</p>
       </div>
 
       <div class="footer-right">
@@ -879,6 +898,7 @@
     </div>
   </footer>
 
+  <script src="changelog.js?v=0.3.5" defer></script>
   <script src="app.js?v=0.3.5" defer></script>
 </body>
 </html>

@@ -15,6 +15,7 @@ pub const TITLEBAR_HTML: &str = include_str!("assets/titlebar.html");
 
 const SPOTIFY_CLEAN_CSS: &str = include_str!("assets/spotify_clean.css");
 const SPOTIFY_BRIDGE_JS: &str = include_str!("assets/spotify_bridge.js");
+const SPOTIFY_TIER2_JS: &str = include_str!("assets/spotify_tier2.js");
 
 fn quote_js_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 16);
@@ -39,7 +40,7 @@ pub fn build_init_script() -> String {
     let css_lit = quote_js_string(SPOTIFY_CLEAN_CSS);
     let shortcuts_lit = quote_js_string(&shortcuts::render_help_grid_html());
     format!(
-        "window.__RMS_CLEAN_CSS = {css_lit};\nwindow.__RMS_SHORTCUTS_HTML = {shortcuts_lit};\n{SPOTIFY_BRIDGE_JS}"
+        "window.__RMS_CLEAN_CSS = {css_lit};\nwindow.__RMS_SHORTCUTS_HTML = {shortcuts_lit};\n{SPOTIFY_BRIDGE_JS}\n{SPOTIFY_TIER2_JS}"
     )
 }
 
@@ -99,6 +100,53 @@ pub fn build_sync_state_script(
 pub fn build_toast_script(message: &str) -> String {
     let escaped = message.replace('\\', "\\\\").replace('"', "\\\"");
     format!("window.__rmsSync?.({{toast:\"{escaped}\"}});")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_tier2_sync_script(
+    private_session: bool,
+    private_mins: i64,
+    discord_enabled: bool,
+    discord_has_id: bool,
+    discord_connected: bool,
+    toasts_enabled: bool,
+    romanize_enabled: bool,
+    mini_active: bool,
+    mini_mode: &str,
+    hotkeys_json: &str,
+    filter_json: &str,
+) -> String {
+    format!(
+        "window.__rmsTier2Sync?.({{privateSession:{private_session},privateMins:{private_mins},discordEnabled:{discord_enabled},discordHasId:{discord_has_id},discordConnected:{discord_connected},toastsEnabled:{toasts_enabled},romanizeEnabled:{romanize_enabled},miniActive:{mini_active},miniMode:{},hotkeys:{hotkeys_json},filters:{filter_json}}});",
+        crate::discord_rpc::json_escape(mini_mode),
+    )
+}
+
+pub fn build_lyrics_push_script(
+    payload_json: Option<&str>,
+    track_key: &str,
+    loading: bool,
+) -> String {
+    let key_esc = crate::discord_rpc::json_escape(track_key);
+    let data = payload_json.unwrap_or("null");
+    format!("window.__rmsLyricsData?.({{trackKey:{key_esc},loading:{loading},payload:{data}}});")
+}
+
+pub fn build_stats_push_script(stats_json: &str) -> String {
+    format!("window.__rmsStatsData?.({stats_json});")
+}
+
+pub fn build_action_trigger_script(action_id: &str) -> String {
+    format!(
+        "window.__rmsRunAction?.({});",
+        crate::discord_rpc::json_escape(action_id)
+    )
+}
+
+pub fn build_seek_permille_script(permille: u16) -> String {
+    format!(
+        "(() => {{ const inp = document.querySelector('[data-testid=\"playback-progressbar\"] input[type=\"range\"], [data-testid=\"progress-bar\"] input[type=\"range\"]'); if (!inp) return; const max = Number(inp.max) || 0; if (max <= 0) return; const v = Math.round((max * {permille}) / 1000); inp.value = String(v); inp.dispatchEvent(new Event('input', {{ bubbles: true }})); inp.dispatchEvent(new Event('change', {{ bubbles: true }})); }})();"
+    )
 }
 
 pub const OFFLINE_HTML: &str = r#"<!DOCTYPE html>

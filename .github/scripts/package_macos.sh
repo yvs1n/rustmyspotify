@@ -3,13 +3,14 @@ set -euo pipefail
 
 TARGET="${1:?target triple required (e.g. aarch64-apple-darwin)}"
 PLATFORM="${2:?platform label required (e.g. macos-arm64)}"
-RAW_VERSION="${3:-0.2.3}"
+RAW_VERSION="${3:-0.3.5}"
 VERSION_TAG="${RAW_VERSION#v}"
 if [ -z "$VERSION_TAG" ]; then
-  VERSION_TAG="0.2.3"
+  VERSION_TAG="0.3.5"
 fi
 
 mkdir -p dist/RustMySpotify.app/Contents/MacOS dist/RustMySpotify.app/Contents/Resources
+cp LICENSE THIRD_PARTY_NOTICES.md dist/RustMySpotify.app/Contents/Resources/
 cp "target/${TARGET}/release/rustmyspotify" "dist/rustmyspotify-${PLATFORM}"
 cp "target/${TARGET}/release/rustmyspotify" "dist/RustMySpotify.app/Contents/MacOS/rustmyspotify"
 chmod +x "dist/rustmyspotify-${PLATFORM}" "dist/RustMySpotify.app/Contents/MacOS/rustmyspotify"
@@ -58,7 +59,8 @@ fi
 
 plutil -lint dist/RustMySpotify.app/Contents/Info.plist
 codesign --force --sign - "dist/rustmyspotify-${PLATFORM}"
-codesign --force --deep --sign - dist/RustMySpotify.app
+codesign --force --sign - "dist/RustMySpotify.app/Contents/MacOS/rustmyspotify"
+codesign --force --sign - dist/RustMySpotify.app
 codesign --verify --verbose=2 dist/RustMySpotify.app
 tar -czf "dist/RustMySpotify-${PLATFORM}.tar.gz" -C dist RustMySpotify.app
 rm -rf dist/RustMySpotify.app

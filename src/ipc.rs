@@ -35,16 +35,63 @@ pub enum IpcCommand {
     SpotdlToggle,
     StatePlaying,
     StatePaused,
+    PlaybackProgress(Option<u16>),
     AccountTier(String),
     ShieldToggle,
     MuteToggle,
     VolumeSet(u8),
     VolumeDelta(i16),
     Toast(String),
-    OpenFeedback { kind: FeedbackKind, capture: bool },
+    OpenFeedback {
+        kind: FeedbackKind,
+        capture: bool,
+    },
     FeedbackCaptureUrl(String),
     FeedbackOpenUrl(String),
     UiReady,
+    TrackMeta {
+        track_id: String,
+        title: String,
+        artist: String,
+        album: String,
+        art_url: String,
+        pos_ms: i64,
+        dur_ms: i64,
+        playing: bool,
+        is_ad: bool,
+        artist_ids: Vec<String>,
+    },
+    PrivateToggle,
+    DiscordToggle,
+    DiscordSetId(String),
+    ToastsToggle,
+    RomanizeToggle,
+    AiFilterCycle,
+    SnoozeAdd {
+        kind: String,
+        id: String,
+        label: String,
+    },
+    SnoozeRemove {
+        kind: String,
+        id: String,
+    },
+    HotkeySet {
+        scope: String,
+        action_id: String,
+        combo: String,
+    },
+    HotkeyReset,
+    LyricsFetch(bool),
+    LyricsOffsetDelta(i64),
+    StatsRequest,
+    MiniToggle,
+    MiniReady,
+    MiniDrag,
+    MiniRestore,
+    MiniClose,
+    MiniModeSet(String),
+    MiniSeek(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +137,7 @@ impl FromStr for IpcCommand {
             "spotdl:toggle" => Self::SpotdlToggle,
             "state:playing" => Self::StatePlaying,
             "state:paused" => Self::StatePaused,
+            "progress:none" => Self::PlaybackProgress(None),
             "account:premium" => Self::AccountTier("premium".to_string()),
             "account:free" => Self::AccountTier("free".to_string()),
             "shield:toggle" => Self::ShieldToggle,
@@ -107,7 +155,118 @@ impl FromStr for IpcCommand {
                 capture: false,
             },
             "ui:ready" => Self::UiReady,
+            "private:toggle" => Self::PrivateToggle,
+            "discord:toggle" => Self::DiscordToggle,
+            "toasts:toggle" => Self::ToastsToggle,
+            "romanize:toggle" => Self::RomanizeToggle,
+            "aifilter:cycle" => Self::AiFilterCycle,
+            "hotkey:reset" => Self::HotkeyReset,
+            "lyrics:fetch" => Self::LyricsFetch(false),
+            "lyrics:refresh" => Self::LyricsFetch(true),
+            "stats:request" => Self::StatsRequest,
+            "mini:toggle" => Self::MiniToggle,
+            "mini:ready" => Self::MiniReady,
+            "mini:drag" => Self::MiniDrag,
+            "mini:restore" => Self::MiniRestore,
+            "mini:close" => Self::MiniClose,
+            "mini:prev" => Self::KbdPrev,
+            "mini:play_pause" => Self::KbdPlayPause,
+            "mini:next" => Self::KbdNext,
             _ => {
+                if let Some(rest) = raw.strip_prefix("track:") {
+                    let parts: Vec<&str> = rest.split('\t').collect();
+                    if parts.len() >= 10 {
+                        let artist_ids = parts[9]
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect();
+                        return Ok(Self::TrackMeta {
+                            track_id: parts[0].trim().to_string(),
+                            title: parts[1].trim().to_string(),
+                            artist: parts[2].trim().to_string(),
+                            album: parts[3].trim().to_string(),
+                            art_url: parts[4].trim().to_string(),
+                            pos_ms: parts[5].trim().parse::<i64>().unwrap_or(0).max(0),
+                            dur_ms: parts[6].trim().parse::<i64>().unwrap_or(0).max(0),
+                            playing: parts[7].trim() == "1",
+                            is_ad: parts[8].trim() == "1",
+                            artist_ids,
+                        });
+                    }
+                    return Err(ParseIpcError(raw.to_string()));
+                }
+                if let Some(id) = raw.strip_prefix("discord:set_id:") {
+                    return Ok(Self::DiscordSetId(id.trim().to_string()));
+                }
+                if let Some(rest) = raw.strip_prefix("snooze:artist:") {
+                    let (id, label) = rest.split_once('\t').unwrap_or((rest, ""));
+                    return Ok(Self::SnoozeAdd {
+                        kind: "artist".to_string(),
+                        id: id.trim().to_string(),
+                        label: label.trim().to_string(),
+                    });
+                }
+                if let Some(rest) = raw.strip_prefix("snooze:track:") {
+                    let (id, label) = rest.split_once('\t').unwrap_or((rest, ""));
+                    return Ok(Self::SnoozeAdd {
+                        kind: "track".to_string(),
+                        id: id.trim().to_string(),
+                        label: label.trim().to_string(),
+                    });
+                }
+                if let Some(rest) = raw.strip_prefix("snooze:remove:") {
+                    let (kind, id) = rest
+                        .split_once('\t')
+                        .ok_or_else(|| ParseIpcError(raw.to_string()))?;
+                    return Ok(Self::SnoozeRemove {
+                        kind: kind.trim().to_string(),
+                        id: id.trim().to_string(),
+                    });
+                }
+                if let Some(rest) = raw.strip_prefix("hotkey_set:") {
+                    let parts: Vec<&str> = rest.splitn(3, '\t').collect();
+                    if parts.len() == 3 {
+                        return Ok(Self::HotkeySet {
+                            scope: parts[0].trim().to_string(),
+                            action_id: parts[1].trim().to_string(),
+                            combo: parts[2].trim().to_string(),
+                        });
+                    }
+                    return Err(ParseIpcError(raw.to_string()));
+                }
+                if let Some(delta_str) = raw.strip_prefix("lyrics:offset:") {
+                    let delta = delta_str
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| ParseIpcError(raw.to_string()))?;
+                    return Ok(Self::LyricsOffsetDelta(delta));
+                }
+                if let Some(mode) = raw.strip_prefix("mini:mode:") {
+                    return Ok(Self::MiniModeSet(mode.trim().to_string()));
+                }
+                if let Some(delta_str) = raw.strip_prefix("mini:vol_delta:") {
+                    let delta = delta_str
+                        .trim()
+                        .parse::<i16>()
+                        .map_err(|_| ParseIpcError(raw.to_string()))?;
+                    return Ok(Self::VolumeDelta(delta.clamp(-100, 100)));
+                }
+                if let Some(p_str) = raw.strip_prefix("mini:seek:") {
+                    let p = p_str
+                        .trim()
+                        .parse::<u16>()
+                        .map_err(|_| ParseIpcError(raw.to_string()))?;
+                    return Ok(Self::MiniSeek(p.min(1000)));
+                }
+                if let Some(permille_str) = raw.strip_prefix("progress:") {
+                    let p = permille_str
+                        .trim()
+                        .parse::<u16>()
+                        .map_err(|_| ParseIpcError(raw.to_string()))?;
+                    return Ok(Self::PlaybackProgress(Some(p.min(1000))));
+                }
                 if let Some(url) = raw.strip_prefix("spotdl:") {
                     return Ok(Self::SpotdlDownload(url.to_string()));
                 }
@@ -209,6 +368,14 @@ mod tests {
             Ok(IpcCommand::VolumeDelta(-5))
         );
         assert_eq!(
+            "progress:425".parse::<IpcCommand>(),
+            Ok(IpcCommand::PlaybackProgress(Some(425)))
+        );
+        assert_eq!(
+            "progress:none".parse::<IpcCommand>(),
+            Ok(IpcCommand::PlaybackProgress(None))
+        );
+        assert_eq!(
             "spotdl:https://open.spotify.com/track/123".parse::<IpcCommand>(),
             Ok(IpcCommand::SpotdlDownload(
                 "https://open.spotify.com/track/123".to_string()
@@ -221,12 +388,33 @@ mod tests {
                 capture: true
             })
         );
+        assert_eq!(
+            "hotkey_set:global\tplay_pause\tCtrl+Alt+Space".parse::<IpcCommand>(),
+            Ok(IpcCommand::HotkeySet {
+                scope: "global".to_string(),
+                action_id: "play_pause".to_string(),
+                combo: "Ctrl+Alt+Space".to_string(),
+            })
+        );
+        assert_eq!(
+            "snooze:artist:4Z8W4fKeB5YxbusRsdQVPb\tBot Band".parse::<IpcCommand>(),
+            Ok(IpcCommand::SnoozeAdd {
+                kind: "artist".to_string(),
+                id: "4Z8W4fKeB5YxbusRsdQVPb".to_string(),
+                label: "Bot Band".to_string(),
+            })
+        );
+        assert_eq!(
+            "mini:seek:750".parse::<IpcCommand>(),
+            Ok(IpcCommand::MiniSeek(750))
+        );
     }
 
     #[test]
     fn rejects_unknown_or_invalid_commands() {
         assert!("volume:notanumber".parse::<IpcCommand>().is_err());
         assert!("volume_delta:abc".parse::<IpcCommand>().is_err());
+        assert!("progress:abc".parse::<IpcCommand>().is_err());
         assert!("unknown:action".parse::<IpcCommand>().is_err());
     }
 

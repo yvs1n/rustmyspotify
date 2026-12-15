@@ -134,6 +134,12 @@ sudo apt-get update && sudo apt-get install -y \
 
 ---
 
+## Credits & Acknowledgements
+
+- **ShadeTube (`shadesofdeath/ShadeTube`):** Several architecture and OS integration designs (crash-safe atomic persistence, event-driven Windows audio focus, taskbar progress & Jump Lists, Discord IPC, smart song notifications, AI-artist content filtering, romanization, and keyless lyrics waterfall) are adapted from or inspired by [ShadeTube](https://github.com/shadesofdeath/ShadeTube) under the BSD 4-Clause License. **This product includes software developed by shadesofdeath.** See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license text and community dataset notices.
+
+---
+
 ## Disclaimer
 
 Independent open-source wrapper by [yassinr.me](https://yassinr.me) under the [MIT License](LICENSE). Not affiliated with Spotify AB. Wraps `open.spotify.com` in your OS webview runtime.

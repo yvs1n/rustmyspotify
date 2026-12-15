@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.5)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.5"
 
 permissions:
   contents: write
@@ -81,6 +81,8 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/rustmyspotify.exe" "dist/rustmyspotify.exe"
           Copy-Item "target/${{ matrix.target }}/release/rustmyspotify.exe" "dist/bundle/rustmyspotify.exe"
           Copy-Item "README.md" "dist/bundle/README.md"
+          Copy-Item "LICENSE" "dist/bundle/LICENSE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "dist/bundle/THIRD_PARTY_NOTICES.md"
           Compress-Archive -Path "dist/bundle/*" -DestinationPath "dist/RustMySpotify-win64.zip" -Force
           Remove-Item -Recurse -Force dist/bundle
 
@@ -99,6 +101,8 @@ jobs:
           cp "target/${{ matrix.target }}/release/rustmyspotify" "dist/rustmyspotify-linux-x64"
           cp "target/${{ matrix.target }}/release/rustmyspotify" "dist/bundle/rustmyspotify"
           cp "README.md" "dist/bundle/README.md"
+          cp "LICENSE" "dist/bundle/LICENSE"
+          cp "THIRD_PARTY_NOTICES.md" "dist/bundle/THIRD_PARTY_NOTICES.md"
           chmod +x "dist/rustmyspotify-linux-x64" "dist/bundle/rustmyspotify"
           tar -czf "dist/RustMySpotify-linux-x64.tar.gz" -C dist/bundle .
           rm -rf dist/bundle
@@ -112,6 +116,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -121,6 +127,22 @@ jobs:
         run: |
           cd artifacts
           sha256sum * > SHA256SUMS.txt
+
+      - name: Update Scoop & WinGet manifests
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          python3 tools/update_manifests.py --version "$VERSION" --checksums artifacts/SHA256SUMS.txt
+          cp bucket/rustmyspotify.json artifacts/rustmyspotify.scoop.json
+          if [ "${{ github.event_name }}" = "push" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add bucket/rustmyspotify.json packaging/winget/
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(release): update Scoop and WinGet manifests for v${VERSION}"
+              git push origin HEAD:main || echo "::warning::Could not push manifest commit directly to main"
+            fi
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

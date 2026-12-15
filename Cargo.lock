@@ -1865,6 +1865,7 @@ dependencies = [
  "tray-icon",
  "webview2-com",
  "windows",
+ "windows-core",
  "wry",
 ]
 

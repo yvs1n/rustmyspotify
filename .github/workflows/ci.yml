@@ -42,7 +42,24 @@ jobs:
       - name: Verify release build
         run: cargo build --release --locked
 
-      - name: Verify macOS app bundle & codesign packaging
+      - name: Run headless smoke test
+        shell: bash
+        run: |
+          TMP_DATA=$(mktemp -d)
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            RUSTMYSPOTIFY_DATA_DIR="$TMP_DATA" ./target/release/rustmyspotify.exe --smoke-test
+          else
+            RUSTMYSPOTIFY_DATA_DIR="$TMP_DATA" ./target/release/rustmyspotify --smoke-test
+          fi
+          rm -rf "$TMP_DATA"
+
+      - name: Verify changelog & package manifests
+        if: runner.os == 'Linux'
+        run: |
+          python3 tools/site_changelog.py --check
+          python3 tools/update_manifests.py --check
+
+      - name: Verify macOS app bundle, dylibs & codesign packaging
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -50,6 +67,12 @@ jobs:
           mkdir -p "target/${HOST_TARGET}/release"
           cp target/release/rustmyspotify "target/${HOST_TARGET}/release/rustmyspotify"
           bash .github/scripts/package_macos.sh "${HOST_TARGET}" "macos-ci" "0.0.0-ci"
+          DYLIBS=$(otool -L "dist/rustmyspotify-macos-ci")
+          echo "$DYLIBS"
+          if echo "$DYLIBS" | grep -E '(/opt/homebrew|/usr/local)' ; then
+            echo "::error::macOS binary links non-system Homebrew dylibs"
+            exit 1
+          fi
           rm -rf dist
 
   audit:

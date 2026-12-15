@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustMySpotify Mini</title>
+<style>
+  :root {
+    --bg: oklch(0.14 0.01 250 / 0.96);
+    --surface: oklch(0.19 0.012 250);
+    --surface-hi: oklch(0.25 0.015 250);
+    --border: rgb(255 255 255 / 0.11);
+    --text: oklch(0.96 0.005 250);
+    --muted: oklch(0.70 0.01 250);
+    --accent: oklch(0.78 0.20 148);
+    --r-outer: 14px;
+    --pad: 8px;
+    --r-inner: max(0px, calc(var(--r-outer) - var(--pad)));
+  }
+  * { box-sizing: border-box; user-select: none; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100dvh; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    border-radius: var(--r-outer);
+    border: 1px solid var(--border);
+  }
+  .shell {
+    width: 100%; height: 100%;
+    padding: var(--pad);
+    display: flex; flex-direction: column; justify-content: space-between;
+    position: relative;
+  }
+  .row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .art {
+    border-radius: var(--r-inner);
+    background: var(--surface);
+    background-size: cover; background-position: center;
+    border: 1px solid var(--border);
+    flex: none; position: relative; overflow: hidden;
+  }
+  .meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .artist { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lyric {
+    font-size: 11px; font-weight: 500; color: var(--accent);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    min-height: 14px;
+  }
+  .controls { display: flex; align-items: center; gap: 3px; flex: none; }
+  button {
+    width: 26px; height: 26px; border: 0; border-radius: 7px;
+    background: transparent; color: var(--text); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background 120ms ease, transform 80ms ease;
+  }
+  button:hover { background: var(--surface-hi); }
+  button:active { transform: scale(0.94); }
+  button.play {
+    width: 28px; height: 28px; border-radius: 999px;
+    background: var(--text); color: oklch(0.14 0.01 250);
+  }
+  button.play:hover { background: oklch(1 0 0); }
+  button svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  button.play svg { fill: currentColor; stroke: none; }
+  .seek-wrap {
+    width: 100%; height: 10px; display: flex; align-items: center; cursor: pointer;
+  }
+  .seek-track {
+    width: 100%; height: 4px; border-radius: 999px;
+    background: rgb(255 255 255 / 0.14); overflow: hidden;
+  }
+  .seek-fill {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg in oklch, var(--accent), oklch(0.84 0.17 158));
+    transition: width 180ms linear;
+  }
+  .top-actions { display: flex; align-items: center; gap: 2px; }
+  .pill {
+    font-size: 10px; font-weight: 600; letter-spacing: 0.03em;
+    padding: 2px 6px; border-radius: 999px;
+    background: rgb(255 255 255 / 0.08); color: var(--muted);
+    width: auto; height: 20px;
+  }
+  .pill:hover { color: var(--text); background: var(--surface-hi); }
+
+  /* Mode: STRIP (340 x 56) */
+  body[data-mode="strip"] .shell { flex-direction: row; align-items: center; padding: 6px 8px; gap: 8px; }
+  body[data-mode="strip"] .art { width: 40px; height: 40px; border-radius: 8px; }
+  body[data-mode="strip"] .lyric,
+  body[data-mode="strip"] .seek-wrap,
+  body[data-mode="strip"] .wide-head { display: none; }
+
+  /* Mode: SQUARE (220 x 260) */
+  body[data-mode="square"] .shell { padding: 8px; gap: 6px; }
+  body[data-mode="square"] .art { width: 100%; height: 150px; }
+  body[data-mode="square"] .wide-head { position: absolute; top: 12px; right: 12px; z-index: 2; background: oklch(0.14 0.01 250 / 0.72); border-radius: 999px; padding: 2px; backdrop-filter: blur(8px); }
+  body[data-mode="square"] .strip-only { display: none; }
+
+  /* Mode: WIDE (420 x 148) */
+  body[data-mode="wide"] .art { width: 88px; height: 88px; }
+  body[data-mode="wide"] .strip-only { display: none; }
+</style>
+</head>
+<body data-mode="strip">
+  <div class="shell" id="drag-root">
+    <div class="wide-head top-actions">
+      <button class="pill" id="btn-mode" title="Switch layout (Strip / Square / Wide)">Strip</button>
+      <button id="btn-restore" title="Return to main window">
+        <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+      </button>
+      <button id="btn-close" title="Close Mini Player">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <div class="row" style="width:100%;flex:1;min-height:0">
+      <div class="art" id="art"></div>
+      <div class="meta">
+        <div class="title" id="title">Nothing playing</div>
+        <div class="artist" id="artist">Spotify</div>
+        <div class="lyric" id="lyric"></div>
+      </div>
+      <div class="controls">
+        <button id="btn-prev" title="Previous">
+          <svg viewBox="0 0 24 24"><path d="M19 20 9 12l10-8v16zM5 19V5"/></svg>
+        </button>
+        <button class="play" id="btn-play" title="Play / Pause">
+          <svg id="play-ico" viewBox="0 0 24 24"><polygon points="6,4 20,12 6,20"/></svg>
+        </button>
+        <button id="btn-next" title="Next">
+          <svg viewBox="0 0 24 24"><path d="m5 4 10 8-10 8V4zM19 5v14"/></svg>
+        </button>
+        <button class="pill strip-only" id="btn-mode-strip" title="Switch Mini Player size">Size</button>
+        <button class="strip-only" id="btn-restore-strip" title="Show main window">
+          <svg viewBox="0 0 24 24"><path d="M15 3h6v6M21 3l-7 7"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="seek-wrap" id="seek-bar" title="Seek">
+      <div class="seek-track"><div class="seek-fill" id="seek-fill"></div></div>
+    </div>
+  </div>
+<script>
+(() => {
+  const post = (m) => window.ipc && window.ipc.postMessage(m);
+  const byId = (id) => document.getElementById(id);
+  const modeOrder = ['strip', 'square', 'wide'];
+  let curMode = 'strip';
+
+  document.addEventListener('mousedown', (e) => {
+    if (e.button === 0 && !e.target.closest('button, .seek-wrap')) {
+      post('mini:drag');
+    }
+  });
+
+  window.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    post(e.deltaY < 0 ? 'mini:vol_delta:5' : 'mini:vol_delta:-5');
+  }, { passive: false });
+
+  byId('btn-prev').addEventListener('click', () => post('mini:prev'));
+  byId('btn-play').addEventListener('click', () => post('mini:play_pause'));
+  byId('btn-next').addEventListener('click', () => post('mini:next'));
+  byId('btn-restore').addEventListener('click', () => post('mini:restore'));
+  byId('btn-restore-strip').addEventListener('click', () => post('mini:restore'));
+  byId('btn-close').addEventListener('click', () => post('mini:close'));
+
+  const cycleMode = () => {
+    const next = modeOrder[(modeOrder.indexOf(curMode) + 1) % modeOrder.length];
+    post('mini:mode:' + next);
+  };
+  byId('btn-mode').addEventListener('click', cycleMode);
+  byId('btn-mode-strip').addEventListener('click', cycleMode);
+
+  byId('seek-bar').addEventListener('click', (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    post('mini:seek:' + Math.round(pct * 1000));
+  });
+
+  window.__rmsMiniSync = (st) => {
+    if (!st) return;
+    if (st.mode) {
+      curMode = st.mode;
+      document.body.dataset.mode = st.mode;
+      byId('btn-mode').textContent = st.mode[0].toUpperCase() + st.mode.slice(1);
+    }
+    if (typeof st.title === 'string') byId('title').textContent = st.title || 'Nothing playing';
+    if (typeof st.artist === 'string') byId('artist').textContent = st.artist || 'Spotify';
+    if (typeof st.lyric === 'string') byId('lyric').textContent = st.lyric;
+    if (typeof st.artUrl === 'string') {
+      byId('art').style.backgroundImage = st.artUrl.startsWith('https://')
+        ? `url("${st.artUrl.replace(/"/g, '')}")`
+        : '';
+    }
+    if (typeof st.progress === 'number') {
+      byId('seek-fill').style.width = `${(st.progress / 10).toFixed(1)}%`;
+    }
+    const ico = byId('play-ico');
+    if (ico && typeof st.playing === 'boolean') {
+      ico.innerHTML = st.playing
+        ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
+        : '<polygon points="6,4 20,12 6,20"/>';
+    }
+  };
+
+  post('mini:ready');
+})();
+</script>
+</body>
+</html>
