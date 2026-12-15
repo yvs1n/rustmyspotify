@@ -44,8 +44,8 @@ mod imp {
         DestinationList, EnumerableObjectCollection, FOLDERID_Programs, ICustomDestinationList,
         IShellLinkW, ITaskbarList3, KF_FLAG_DONT_VERIFY, SHCNE_CREATE, SHCNE_UPDATEITEM,
         SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify, SHGetKnownFolderPath, ShellLink,
-        TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TBPFLAG, THB_FLAGS, THB_ICON, THB_TOOLTIP,
-        THBF_ENABLED, THBN_CLICKED, THUMBBUTTON, TaskbarList,
+        TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TBPFLAG,
+        THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_ENABLED, THBN_CLICKED, THUMBBUTTON, TaskbarList,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, ChangeWindowMessageFilterEx, CreateIcon, DestroyIcon, GW_HWNDPREV,
@@ -421,6 +421,8 @@ mod imp {
         None,
         Normal(u16),
         Paused(u16),
+        Loading,
+        Error(u16),
     }
 
     impl ProgressState {
@@ -429,13 +431,15 @@ mod imp {
                 Self::None => TBPF_NOPROGRESS,
                 Self::Normal(_) => TBPF_NORMAL,
                 Self::Paused(_) => TBPF_PAUSED,
+                Self::Loading => TBPF_INDETERMINATE,
+                Self::Error(_) => TBPF_ERROR,
             }
         }
 
         fn completed(self) -> Option<u64> {
             match self {
-                Self::Normal(v) | Self::Paused(v) => Some(u64::from(v)),
-                Self::None => None,
+                Self::Normal(v) | Self::Paused(v) | Self::Error(v) => Some(u64::from(v)),
+                Self::None | Self::Loading => None,
             }
         }
     }
@@ -535,6 +539,18 @@ mod imp {
                 Some(p) if p > 0 => ProgressState::Paused(p.min(1000)),
                 _ => ProgressState::None,
             };
+            self.update_progress(next);
+        }
+
+        pub fn set_transient_progress(&mut self, error: bool, last: Option<u16>) {
+            self.update_progress(if error {
+                ProgressState::Error(last.filter(|&v| v > 0).unwrap_or(1000))
+            } else {
+                ProgressState::Loading
+            });
+        }
+
+        fn update_progress(&mut self, next: ProgressState) {
             if next == self.last_progress {
                 return;
             }
@@ -1262,6 +1278,7 @@ mod imp {
         pub fn ensure_buttons(&mut self, _is_playing: bool, _volume: u8, _muted: bool) {}
         pub fn readd_buttons(&mut self, _is_playing: bool, _volume: u8, _muted: bool) {}
         pub fn update_state(&mut self, _is_playing: bool, _volume: u8, _muted: bool) {}
+        pub fn set_transient_progress(&mut self, _error: bool, _last: Option<u16>) {}
         pub fn set_progress(&mut self, _is_playing: bool, _permille: Option<u16>) {}
     }
 

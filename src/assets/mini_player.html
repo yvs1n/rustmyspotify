@@ -72,7 +72,7 @@
   }
   .seek-fill {
     height: 100%; width: 0%;
-    background: linear-gradient(90deg in oklch, var(--accent), oklch(0.84 0.17 158));
+    background: var(--accent);
     transition: width 180ms linear;
   }
   .top-actions { display: flex; align-items: center; gap: 2px; }
@@ -100,6 +100,23 @@
   /* Mode: WIDE (420 x 148) */
   body[data-mode="wide"] .art { width: 88px; height: 88px; }
   body[data-mode="wide"] .strip-only { display: none; }
+/* Proof of concept for RustMySpotify mini_player.html at 220 Ã— 260 */
+body[data-mode="square"] .row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto auto;
+  gap: 5px;
+}
+body[data-mode="square"] .art { height: 100%; }
+body[data-mode="square"] .wide-head { z-index: 2; }
+body[data-mode="square"] .controls { justify-content: center; }
+body[data-mode="square"] .meta { text-align: center; }
+
+
+  .shell::before { content:""; position:absolute; pointer-events:none; inset:0; background:var(--art,none) center/cover; filter:blur(24px) saturate(1.5); opacity:.14; z-index:-1 }
+  .shell { isolation:isolate; overflow:hidden; }
+  button:focus-visible,.seek-wrap:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  @media(prefers-reduced-motion:reduce) { * { transition:none !important; transform:none !important } }
 </style>
 </head>
 <body data-mode="strip">
@@ -180,30 +197,49 @@
     post('mini:seek:' + Math.round(pct * 1000));
   });
 
+  const seek = byId('seek-bar');
+  seek.setAttribute('role','slider');
+  seek.setAttribute('aria-label','Song position');
+  seek.setAttribute('aria-valuemax','1000');
+  seek.tabIndex = 0;
+  seek.onkeydown = e => {
+    const value = Number(seek.getAttribute('aria-valuenow'));
+    const keys = {ArrowLeft:value-10,ArrowRight:value+10,Home:0,End:1000};
+    if (Object.hasOwn(keys,e.key)) {
+      e.preventDefault();
+      post('mini:seek:'+Math.min(1000,Math.max(0,keys[e.key])));
+    }
+  };
+  let prev = {};
   window.__rmsMiniSync = (st) => {
     if (!st) return;
-    if (st.mode) {
+    if (st.mode && st.mode !== prev.mode) {
       curMode = st.mode;
       document.body.dataset.mode = st.mode;
       byId('btn-mode').textContent = st.mode[0].toUpperCase() + st.mode.slice(1);
     }
-    if (typeof st.title === 'string') byId('title').textContent = st.title || 'Nothing playing';
-    if (typeof st.artist === 'string') byId('artist').textContent = st.artist || 'Spotify';
-    if (typeof st.lyric === 'string') byId('lyric').textContent = st.lyric;
-    if (typeof st.artUrl === 'string') {
+    if (typeof st.title === 'string' && prev.title !== st.title) byId('title').textContent = st.title || 'Nothing playing';
+    if (typeof st.artist === 'string' && prev.artist !== st.artist) byId('artist').textContent = st.artist || 'Spotify';
+    if (typeof st.lyric === 'string' && prev.lyric !== st.lyric) byId('lyric').textContent = st.lyric;
+    if (typeof st.artUrl === 'string' && prev.artUrl !== st.artUrl) {
       byId('art').style.backgroundImage = st.artUrl.startsWith('https://')
         ? `url("${st.artUrl.replace(/"/g, '')}")`
         : '';
+      window.__rmsThemeCover?.(document.body, st.artUrl);
     }
-    if (typeof st.progress === 'number') {
+    if (typeof st.progress === 'number' && prev.progress !== st.progress) {
+      seek.setAttribute('aria-valuenow',st.progress);
+      seek.setAttribute('aria-valuetext',Math.round(st.progress/10)+'%');
       byId('seek-fill').style.width = `${(st.progress / 10).toFixed(1)}%`;
     }
     const ico = byId('play-ico');
-    if (ico && typeof st.playing === 'boolean') {
+    if (ico && typeof st.playing === 'boolean' && prev.playing !== st.playing) {
+      byId('btn-play').title = st.playing ? 'Pause' : 'Play';
       ico.innerHTML = st.playing
         ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
         : '<polygon points="6,4 20,12 6,20"/>';
     }
+    prev = st;
   };
 
   post('mini:ready');

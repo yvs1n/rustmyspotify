@@ -209,11 +209,11 @@
             if (!img.loading) img.loading = 'lazy';
             img.addEventListener('error', () => {
                 const orig = img.dataset.rmsOrigSrc;
-                if (orig && img.src !== orig) { img.dataset.rmsOrigSrc = ''; img.src = orig; }
+                if (orig && img.src !== orig) { img.dataset.rmsFallback = orig; img.dataset.rmsOrigSrc = ''; img.setAttribute('src', orig); }
             });
         }
         const cur = img.getAttribute('src');
-        if (cur) {
+        if (cur && cur !== img.dataset.rmsFallback) {
             const next = shrinkImg(cur);
             if (next !== cur) {
                 if (!img.dataset.rmsOrigSrc) img.dataset.rmsOrigSrc = cur;
@@ -233,7 +233,7 @@
                 configurable: true, enumerable: true,
                 get() { return desc.get.call(this); },
                 set(val) {
-                    const next = shrinkImg(val);
+                    const next = this.dataset.rmsFallback === val ? val : shrinkImg(val);
                     if (next !== val && !this.dataset.rmsOrigSrc) this.dataset.rmsOrigSrc = val;
                     return desc.set.call(this, next);
                 }
@@ -431,50 +431,75 @@
         return null;
     };
 
-    let lastProgressSent = '';
-    const syncPlaybackProgress = () => {
-        if (inAdBreak) {
-            if (lastProgressSent !== 'progress:none') {
-                lastProgressSent = 'progress:none';
-                window.ipc?.postMessage('progress:none');
-            }
-            return;
-        }
-        const r = document.querySelector('[data-testid="playback-progressbar"] input[type="range"]');
-        if (!r) {
-            if (lastProgressSent !== 'progress:none') {
-                lastProgressSent = 'progress:none';
-                window.ipc?.postMessage('progress:none');
-            }
-            return;
-        }
-        const min = parseFloat(r.min) || 0;
-        const max = parseFloat(r.max) || 0;
-        const cur = parseFloat(r.value) || 0;
-        if (max <= min) {
-            if (lastProgressSent !== 'progress:none') {
-                lastProgressSent = 'progress:none';
-                window.ipc?.postMessage('progress:none');
-            }
-            return;
-        }
-        const permille = Math.max(0, Math.min(1000, Math.round(((cur - min) / (max - min)) * 1000)));
-        const msg = `progress:${permille}`;
-        if (msg !== lastProgressSent) {
-            lastProgressSent = msg;
-            window.ipc?.postMessage(msg);
-        }
+    // One observation drives native progress, track snapshots and the lyric clock.
+    const sliderSelector = '[data-testid="playback-progressbar"] input[type="range"], [data-testid="progress-bar"] input[type="range"]';
+    const progressRange = () => document.querySelector(sliderSelector);
+    const getProgress = () => {
+        const input = progressRange();
+        const min = Number(input?.min) || 0;
+        const span = Number(input?.max) - min;
+        if (inAdBreak || !(span > 0)) return [0, 0];
+        // Disambiguate long recordings with a seconds range and short previews in ms.
+        const time = document.querySelector('[data-testid="playback-duration"]')?.textContent || '';
+        const seconds = /^\s*\d+(?::\d\d){1,2}\s*$/.test(time)
+            ? time.split(':').reduce((s, v) => s * 60 + Number(v), 0) : 0;
+        const scale = (seconds ? Math.abs(seconds - span) <= 1 : span < 3600) ? 1000 : 1;
+        return [Math.round(Math.min(span, Math.max(0, Number(input.value) - min)) * scale), Math.round(span * scale)];
     };
-
-    const syncPlaybackState = () => {
+    let lastProgressSent = '';
+    let transient = '', errorReset, reconcile;
+    let showProgress = true;
+    try { showProgress = localStorage.getItem('rms.taskbar') !== 'off'; } catch {}
+    window.__rmsProgressEnabled = () => showProgress;
+    window.__rmsToggleProgress = () => {
+        showProgress = !showProgress;
+        try { localStorage.setItem('rms.taskbar', showProgress ? 'on' : 'off'); } catch {}
+        syncPlaybackState();
+    };
+    const syncPlaybackState = (seek = false) => {
         const playing = detectIsPlaying();
         if (playing !== null && playing !== state.playing) {
             state.playing = playing;
             window.ipc?.postMessage(playing ? 'state:playing' : 'state:paused');
         }
-        syncPlaybackProgress();
-        window.__rmsOnTrackTick?.();
+        const [posMs, durMs] = getProgress();
+        const status = window.__rmsOnTrackTick?.(posMs, durMs, seek) || {};
+        if (status.changed || seek || (!state.playing && transient === 'loading')) transient = '';
+        let progress = durMs ? Math.round(posMs * 1000 / durMs) : 'none';
+        if (transient === 'loading' && !posMs && state.playing) progress = 'loading';
+        if (transient === 'error') progress = 'error';
+        if (!showProgress || inAdBreak) progress = 'none';
+        if (progress !== lastProgressSent) {
+            lastProgressSent = progress;
+            window.ipc?.postMessage('progress:' + progress);
+        }
     };
+    window.__rmsSamplePlayback = () => syncPlaybackState();
+    const onSeek = () => {
+        syncPlaybackState(true);
+        clearTimeout(reconcile);
+        reconcile = setTimeout(() => syncPlaybackState(), 180);
+    };
+    for (const type of ['input', 'change']) {
+        document.addEventListener(type, e => {
+            if (e.target.matches?.(sliderSelector)) onSeek();
+        }, true);
+    }
+    // Only accept media states from the current song, never from unrelated previews.
+    for (const type of ['waiting', 'playing', 'pause', 'seeked', 'ended', 'error']) {
+        document.addEventListener(type, e => {
+            const audio = e.target;
+            if (!(audio instanceof HTMLAudioElement) || inAdBreak) return;
+            const [,duration] = getProgress();
+            if (!duration || !Number.isFinite(audio.duration) || Math.abs(audio.duration * 1000 - duration) > 1500) return;
+            clearTimeout(errorReset);
+            transient = type === 'waiting' ? 'loading' : type === 'error' ? 'error' : '';
+            if (transient === 'error') errorReset = setTimeout(() => { transient = ''; syncPlaybackState(); }, 4000);
+            if (type === 'seeked') onSeek();
+            else syncPlaybackState();
+        }, true);
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncPlaybackState(); });
 
     // Compact titlebar host (macOS inline bar + cross-platform volume/settings popover)
     const mountTitlebar = () => {
@@ -859,8 +884,9 @@
     window.__rmsNextTrack = () => clickBtn(['[data-testid="control-button-skip-forward"]', '[data-testid="now-playing-bar"] button[aria-label*="Next" i]']);
     window.__rmsPrevTrack = () => clickBtn(['[data-testid="control-button-skip-back"]', '[data-testid="now-playing-bar"] button[aria-label*="Previous" i]']);
     window.__rmsSeekRatio = (rawRatio) => {
+        if (inAdBreak) return;
         const ratio = Math.max(0, Math.min(1, Number(rawRatio) || 0));
-        const r = document.querySelector('[data-testid="playback-progressbar"] input[type="range"]');
+        const r = progressRange();
         if (r) {
             const min = parseFloat(r.min) || 0, max = parseFloat(r.max) || 100, step = parseFloat(r.step) || 1;
             const val = String(Math.max(min, Math.min(max, Math.round((min + (max - min) * ratio) / step) * step)));
@@ -872,10 +898,10 @@
         }
     };
     window.__rmsSeekDelta = (deltaSec) => {
-        const r = document.querySelector('[data-testid="playback-progressbar"] input[type="range"]');
-        if (r) {
-            const min = parseFloat(r.min) || 0, max = parseFloat(r.max) || 0, cur = parseFloat(r.value) || 0;
-            if (max > min) { window.__rmsSeekRatio((cur + (max > 10000 ? deltaSec * 1000 : deltaSec) - min) / (max - min)); return true; }
+        const [pos, dur] = getProgress();
+        if (dur && !inAdBreak) {
+            window.__rmsSeekRatio((pos + deltaSec * 1000) / dur);
+            return true;
         }
         return false;
     };
@@ -943,6 +969,7 @@
             if (isEditable(e)) { try { getDeepActive()?.blur?.(); } catch (_) {} window.__rmsFocusRegion('main'); }
             return;
         }
+        if (window.__rmsModalKey?.(e)) return;
         if (window.__rmsHandleCustomHotkey?.(e, isEditable(e))) return;
         if (k === 'F6' && !e.ctrlKey && !e.metaKey && !e.altKey) {
             e.preventDefault(); e.stopPropagation();
@@ -1029,10 +1056,10 @@
     }, true);
 
     const onReady = () => {
-        injectStyle(); syncDom(); mountTitlebar(); syncPlaybackState();
+        injectStyle(); syncDom(); mountTitlebar(); handleAdPlayback(); syncPlaybackState();
         window.__rmsWatchVolumeBar?.();
         document.querySelectorAll('img').forEach(optimizeImg);
-        handleAdPlayback(); inspectAccountDom();
+        inspectAccountDom();
 
         let syncTimer = null;
         const scheduleSync = () => {
@@ -1041,11 +1068,12 @@
                 syncTimer = null;
                 if (!document.getElementById('rms-titlebar-host')) mountTitlebar();
                 window.__rmsWatchVolumeBar?.();
-                syncPlaybackState(); handleAdPlayback(); inspectAccountDom(); syncDom();
+                handleAdPlayback(); syncPlaybackState(); inspectAccountDom(); syncDom();
             }, 100);
         };
 
         new MutationObserver((mutations) => {
+            window.__rmsRowsChanged?.(mutations);
             for (const m of mutations) {
                 if (m.type === 'attributes' && m.target.tagName === 'IMG') optimizeImg(m.target);
                 else m.addedNodes?.forEach((n) => {
@@ -1055,9 +1083,10 @@
                 });
             }
             scheduleSync();
-        }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'src', 'srcset'] });
+        }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label', 'src', 'srcset', 'href', 'value', 'max'] });
+        // Recovery sample for hosts that only update the slider's value property.
         setInterval(() => {
-            if (state.playing) syncPlaybackProgress();
+            if (state.playing || detectIsPlaying() === true) syncPlaybackState();
         }, 1000);
         window.addEventListener('popstate', () => { syncDom(); setTimeout(syncDom, 150); });
     };

@@ -984,6 +984,11 @@ fn main() {
                                 bar.set_progress(false, last_progress);
                             }
                         }
+                        ipc::IpcCommand::PlaybackLoading | ipc::IpcCommand::PlaybackError => {
+                            if let Some(ref mut bar) = taskbar_bar {
+                                bar.set_transient_progress(matches!(cmd, ipc::IpcCommand::PlaybackError), last_progress);
+                            }
+                        }
                         ipc::IpcCommand::PlaybackProgress(permille) => {
                             last_progress = permille;
                             if let Some(ref mut bar) = taskbar_bar {

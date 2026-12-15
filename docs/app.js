@@ -168,7 +168,7 @@
     ];
 
     let trackIdx = 0;
-    let isPlaying = true;
+    let isPlaying = !preferReduced;
     let shieldOn = true;
     let spotdlEnabled = true;
     let blockedCount = 14;
@@ -256,6 +256,7 @@
         const cur = formatTime(Number(simScrub?.value || 102));
         timerEl.textContent = `${isPlaying ? 'PLAYING' : 'PAUSED'} • ${cur} / 03:18`;
       }
+      syncListening();
     };
 
     const showPopover = (title, html) => {
@@ -462,15 +463,95 @@
       syncTrackUi();
     });
 
-    if (!preferReduced) {
-      setInterval(() => {
-        if (!isPlaying || !simScrub) return;
-        const nextVal = (Number(simScrub.value) + 1) % 198;
-        simScrub.value = String(nextVal);
-        if (simElapsed) simElapsed.textContent = formatTime(nextVal);
-        if (timerEl) timerEl.textContent = `PLAYING • ${formatTime(nextVal)} / 03:18`;
-      }, 1000);
+    // The main player, lyric preview and taskbar use the same timeline.
+    const listen = document.getElementById('demoLyrics');
+    const lyricButton = document.getElementById('tryLyrics');
+    const verses = [...listen.querySelectorAll('button:not(.try-lyrics)')];
+    const miniToggle = document.getElementById('miniToggle');
+    const taskProgress = document.getElementById('taskProgress');
+    const stanza = [
+      'Streetlights soften in the rain', 'The signal travels down the line',
+      'A little static in the air', 'Your voice comes through the wires',
+      'The last train crosses the bay', 'We watch the water catch the light',
+      'The city moves beneath our feet', 'And everything falls into time'
+    ];
+    let previousTrack = trackIdx;
+    let elapsed = Number(simScrub.value), anchor = performance.now(), animation, visible = true;
+    const showLyrics = enabled => {
+      listen.hidden = !enabled;
+      simWindow.classList.toggle('listening', enabled);
+      lyricButton.setAttribute('aria-pressed',String(enabled));
+      lyricButton.textContent = enabled ? 'Back to library' : 'Show lyrics';
+      simMinOverlay.classList.add('is-hidden');
+      if (enabled) {
+        simPopover.classList.add('is-hidden');
+        clearSpotlights();
+      }
+      document.getElementById('zoneCalloutBar').hidden = enabled;
+      renderTime();
+    };
+    function renderTime() {
+      cancelAnimationFrame(animation);
+      const line = Math.min(32, Math.floor(elapsed / 6));
+      const lyric = n => stanza[(n + trackIdx * 2) % stanza.length];
+      const time = formatTime(Math.floor(elapsed));
+      simElapsed.textContent = time;
+      simScrub.value = Math.floor(elapsed);
+      if (timerEl) timerEl.textContent = (isPlaying ? 'PLAYING' : 'PAUSED') + ' • ' + time + ' / 03:18';
+      taskProgress.style.setProperty('--position', elapsed / 198 * 100 + '%');
+      document.getElementById('taskTime').textContent = time + ' / 03:18';
+      document.getElementById('miniLine').textContent = lyric(line);
+      verses.forEach((btn,i) => {
+        const index = line + i - 1;
+        btn.disabled = index < 0 || index >= 33;
+        const text = btn.disabled ? '' : lyric(index);
+        if (btn.textContent !== text) btn.textContent = text;
+        btn.onclick = () => {
+          simScrub.value = index * 6;
+          simScrub.dispatchEvent(new Event('input'));
+        };
+      });
+      if (listen.hidden || !isPlaying || preferReduced || !visible || document.hidden || !simMinOverlay.classList.contains('is-hidden')) {
+        verses[1].style.setProperty('--fill','100%');
+        return;
+      }
+      const paint = () => {
+        const fraction = (elapsed % 6 + (performance.now() - anchor) / 1000) / 6;
+        verses[1].style.setProperty('--fill',Math.min(100,fraction * 100) + '%');
+        animation = requestAnimationFrame(paint);
+      };
+      paint();
     }
+    function syncListening() {
+      if (trackIdx !== previousTrack) simScrub.value = 0;
+      previousTrack = trackIdx;
+      elapsed = Number(simScrub.value);
+      anchor = performance.now();
+      const track = SIM_TRACKS[trackIdx];
+      document.getElementById('listenTitle').textContent = track.title;
+      document.getElementById('listenArtist').textContent = track.artist;
+      document.getElementById('miniSong').textContent = track.title + ' · ' + track.artist;
+      miniToggle.textContent = isPlaying ? 'Pause' : 'Play';
+      taskProgress.classList.toggle('paused',!isPlaying);
+      renderTime();
+    }
+    lyricButton.onclick = () => showLyrics(listen.hidden);
+    document.getElementById('listenMinimize').onclick = () => document.getElementById('simMinBtn').click();
+    miniToggle.onclick = togglePlay;
+    for (const id of ['simMinBtn','simRestoreBtn']) document.getElementById(id).addEventListener('click',renderTime);
+    document.querySelectorAll('.hotspot-chip,#simResetBtn').forEach(btn => {
+      btn.addEventListener('click', () => showLyrics(false));
+    });
+    const observer = new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; anchor = performance.now(); renderTime(); });
+    observer.observe(simWindow);
+    document.addEventListener('visibilitychange', () => { anchor = performance.now(); renderTime(); });
+    setInterval(() => {
+      if (!isPlaying || document.hidden || !visible) return;
+      const now = performance.now();
+      elapsed = (elapsed + (now - anchor) / 1000) % 198;
+      anchor = now;
+      renderTime();
+    },1000);
 
     syncTrackUi();
     syncVolume(82, false);

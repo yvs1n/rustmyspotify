@@ -36,6 +36,8 @@ pub enum IpcCommand {
     StatePlaying,
     StatePaused,
     PlaybackProgress(Option<u16>),
+    PlaybackLoading,
+    PlaybackError,
     AccountTier(String),
     ShieldToggle,
     MuteToggle,
@@ -137,6 +139,8 @@ impl FromStr for IpcCommand {
             "spotdl:toggle" => Self::SpotdlToggle,
             "state:playing" => Self::StatePlaying,
             "state:paused" => Self::StatePaused,
+            "progress:loading" => Self::PlaybackLoading,
+            "progress:error" => Self::PlaybackError,
             "progress:none" => Self::PlaybackProgress(None),
             "account:premium" => Self::AccountTier("premium".to_string()),
             "account:free" => Self::AccountTier("free".to_string()),
@@ -414,6 +418,14 @@ mod tests {
     fn rejects_unknown_or_invalid_commands() {
         assert!("volume:notanumber".parse::<IpcCommand>().is_err());
         assert!("volume_delta:abc".parse::<IpcCommand>().is_err());
+        assert_eq!(
+            "progress:loading".parse::<IpcCommand>(),
+            Ok(IpcCommand::PlaybackLoading)
+        );
+        assert_eq!(
+            "progress:error".parse::<IpcCommand>(),
+            Ok(IpcCommand::PlaybackError)
+        );
         assert!("progress:abc".parse::<IpcCommand>().is_err());
         assert!("unknown:action".parse::<IpcCommand>().is_err());
     }

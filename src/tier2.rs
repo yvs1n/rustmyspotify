@@ -99,7 +99,7 @@ pub struct Tier2Coordinator {
     pub current_track: Option<TrackSnapshot>,
     active_lyrics: Option<LyricsPayload>,
     last_private_active: bool,
-    last_mini_lyric: String,
+    last_mini_script: String,
     mini: Option<MiniPlayerHandle>,
 }
 
@@ -179,7 +179,7 @@ impl Tier2Coordinator {
             current_track: None,
             active_lyrics: None,
             last_private_active: priv_active,
-            last_mini_lyric: String::new(),
+            last_mini_script: String::new(),
             mini: None,
         }
     }
@@ -288,7 +288,10 @@ impl Tier2Coordinator {
             Tier2Event::MiniIpc(raw) => {
                 if let Ok(cmd) = raw.parse::<IpcCommand>() {
                     match cmd {
-                        IpcCommand::MiniReady => self.sync_mini_player(settings),
+                        IpcCommand::MiniReady => {
+                            self.last_mini_script.clear();
+                            self.sync_mini_player(settings);
+                        }
                         IpcCommand::MiniDrag => {
                             if let Some(m) = &self.mini {
                                 let _ = m.window.drag_window();
@@ -415,6 +418,7 @@ impl Tier2Coordinator {
         };
         let p = proxy.clone();
         let mut wb = WebViewBuilder::new()
+            .with_initialization_script(scripts::PLAYER_THEME_JS)
             .with_html(mini_player::MINI_HTML)
             .with_ipc_handler(move |req| {
                 let _ = p.send_event(map_event(Tier2Event::MiniIpc(req.body().to_string())));
@@ -576,13 +580,18 @@ impl Tier2Coordinator {
         std::thread::Builder::new()
             .name("rms-lyrics-fetch".into())
             .spawn(move || {
-                let payload = lyrics::fetch_or_load(
+                let mut payload = lyrics::fetch_or_load(
                     &lyrics_dir,
                     &q,
                     offset_ms,
                     unix_now_secs(),
                     force_refresh,
                 );
+                // The on-disk fallback key is a hash. Consumers use the live
+                // track identity even when Spotify has not supplied a URI.
+                if let Some(ref mut data) = payload {
+                    data.track_key.clone_from(&key);
+                }
                 let _ = p.send_event(map_event(Tier2Event::LyricsFetched {
                     track_key: key,
                     payload,
@@ -768,11 +777,12 @@ impl Tier2Coordinator {
         } else {
             String::new()
         };
-        self.last_mini_lyric = lyric.clone();
         let js = mini_player::build_mini_sync_script(
             mode, title, artist, art_url, playing, permille, &lyric,
         );
-        let _ = mini.webview.evaluate_script(&js);
+        if self.last_mini_script != js && mini.webview.evaluate_script(&js).is_ok() {
+            self.last_mini_script = js;
+        }
     }
 }
 

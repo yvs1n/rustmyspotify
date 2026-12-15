@@ -215,11 +215,11 @@ button {
 }
 
 .nav-cell {
-  grid-column: 5 / span 4;
+  grid-column: 3 / span 8;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 1.5rem;
+  gap: clamp(.65rem, 1.5vw, 1.5rem);
 }
 
 .nav-cell a {
@@ -2407,3 +2407,50 @@ kbd.rms-key {
 .changelog-list strong {
   color: var(--ink-primary);
 }
+
+/* Listening preview */
+@media (min-width:961px) {
+  .header-grid .brand-cell { grid-column:1 / span 2 }
+  .header-grid .actions-cell { grid-column:11 / span 2 }
+}
+.try-lyrics { padding:.4rem .8rem; border-radius:999px; background:#9ff1b4; color:#122113; font-weight:650; font-size:.8rem; cursor:pointer }
+.try-lyrics:hover { background:#c6ffd3 }
+.rms-sim-window.listening .rms-sp-body, .rms-sim-window.listening .rms-sp-header { display:none }
+#demoLyrics:not([hidden]) {
+  display:grid; grid-template-columns:32% minmax(0,1fr); align-items:center; gap:7%; padding:5% 7%;
+  background:radial-gradient(ellipse at 8% 8%,#89412e,transparent 70%),linear-gradient(140deg,#191a20,#41283b); color:#fff;
+}
+.demo-art div { aspect-ratio:1; border-radius:4%; box-shadow:0 12px 32px #0004;
+  background:radial-gradient(ellipse at 28% 125%,#292033 0 50%,transparent 50.3%),
+  radial-gradient(circle at 66% 40%,#fff0bd 0 23%,transparent 23.3%),repeating-radial-gradient(circle at 66% 40%,#f89069 0 2px,#ffac7d 3px 5px) }
+.demo-art strong,.demo-art small { display:block; overflow-wrap:anywhere }
+.demo-art strong { margin-top:12px; font-size:clamp(18px,2vw,32px); letter-spacing:-.04em }
+.demo-art small { color:#fffd }
+.demo-lines small { color:#fffd; font-size:11px; letter-spacing:.09em }
+.demo-lines button:not(.try-lyrics) { display:block; border:0; background:transparent; color:#fffb; text-align:left; padding:12px 0; font-weight:700; font-size:clamp(17px,2.3vw,30px); line-height:1.15; min-height:2em; letter-spacing:-.035em; cursor:pointer }
+.demo-lines button:not(.try-lyrics):hover { color:white }
+.demo-lines button:nth-of-type(2):not(.try-lyrics) { background:linear-gradient(to right,#ffb17f var(--fill),white var(--fill)); background-clip:text; color:transparent; font-size:clamp(23px,3vw,44px) }
+.demo-lines .try-lyrics { margin:20px 0 0; background:#ffffff20; color:white }
+.demo-taskbar { display:flex; align-items:center; gap:12px; font-variant-numeric:tabular-nums }
+#taskProgress { display:grid; place-items:center; background:#fff1; width:52px; height:44px; border-radius:7px; position:relative; overflow:hidden }
+#taskProgress:after { content:""; position:absolute; bottom:0; left:0; height:4px; width:var(--position); background:#64df91 }
+#taskProgress.paused:after { background:#ffce76 }
+#simMinimizedOverlay { position:absolute; inset:0; z-index:12; color:white; background:#111217fa }
+@media(max-width:720px) {
+  #demoLyrics:not([hidden]) { grid-template-columns:minmax(0,1fr); gap:16px; padding:24px 18px }
+  .demo-art div { width:60px; float:left; margin-right:14px }
+  .demo-art strong { margin-top:4px }
+}
+
+@media(max-width:720px) {
+  #simWindow .rms-sim-titlebar { height:auto; padding:6px 8px; flex-wrap:wrap; gap:5px }
+  #simWindow .rms-sim-wincapsule { order:3; justify-content:space-around; width:100%; min-width:0; padding:4px 6px }
+  #simWindow .rms-cap-vol input { min-width:0; width:clamp(32px,11vw,74px) }
+  #simWindow .rms-sp-player { height:auto; padding:10px 12px; grid-template-columns:minmax(0,1fr) auto }
+  #simWindow .rms-pl-center { grid-row:2; grid-column:1/-1 }
+  #simWindow .rms-pl-left div { min-width:0 }
+  #simWindow .rms-pl-left strong,#simWindow .rms-pl-left small { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  #simWindow .rms-pl-scrub input { min-width:0 }
+}
+
+#zoneCalloutBar[hidden] { display:none }

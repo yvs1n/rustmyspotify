@@ -48,6 +48,22 @@ Instead of embedding a custom Electron/Chromium bundle or rewriting Spotify's UI
 
 ---
 
+## Listening preview on this branch
+
+Press **Y** to open lyrics. Choose **Expand** for artwork and playback controls or **Focus** for a full-window lyric view. **F** switches between the two. The player uses timed word fills when the provider supplies them, highlights whole lines for line-only timestamps and leaves plain lyrics free to scroll.
+
+![Expanded listening view with sample artwork and lyrics](docs/assets/listening-preview.png)
+
+*The branch UI running in an offline test with fictional media. The public release may differ.*
+
+- Click a timed line to seek, including while paused. Use the arrow keys on a focused line and press Enter to jump.
+- Scroll ahead to pause following for three seconds. Choose **Follow song** to return immediately.
+- Open **•••** for romanization, timing offsets, refresh and sharing. The system reduced-motion setting disables gliding and uses stepped word highlights.
+- **Ctrl+K** opens commands without losing the lyric view. **Ctrl+M** toggles the mini player. Its Wide and Square modes can fetch lyrics even when the drawer is closed.
+- On Windows, search for **Taskbar progress** in the command palette to switch the indicator on or off.
+
+For an offline UI check, install Python Playwright and run `python tools/listening_check.py` with Edge installed. Set `RMS_BROWSER=chromium` for Playwright Chromium.
+
 ## Controls & Views
 
 <p align="center">
@@ -67,7 +83,7 @@ Instead of embedding a custom Electron/Chromium bundle or rewriting Spotify's UI
 | **Jump Position** | `0` – `9` | Seek to `0%` – `90%` |
 | **Volume & Mute** | `+` / `=`, `Shift+↑` / `-`, `Shift+↓`, `M` | App Volume `+5%` / `-5%`, Toggle Mute |
 | **Playback Modes** | `S` / `R` / `Enter` | Shuffle / Repeat / Play focused track row |
-| **Views & Tools** | `/` or `Ctrl+K`, `Q`, `Y`, `V`, `D`, `B` | Search, Queue, Lyrics, Now Playing View, `spotdl`, Ad Shield |
+| **Views & Tools** | `/`, `Ctrl+K`, `Q`, `Y`, `V`, `D`, `B` | Search, Commands, Queue, Lyrics, Now Playing View, `spotdl`, Ad Shield |
 | **Regions & Grid** | `F6` / `Shift+F6`, `F10` / `Alt+T`, `↑ ↓ ← →` | Cycle Sidebar ↔ Main ↔ Player ↔ Top Bar; 2D spatial arrow navigation |
 | **History & Jumps** | `Alt+1`–`5`, `Alt+←` / `→`, `Esc`, `?` | Jump Home / Search / Liked / New / Playlists, Back/Fwd, close overlay, shortcuts sheet |
 

@@ -14,6 +14,7 @@ pub const JS_PREV_TRACK: &str =
 pub const TITLEBAR_HTML: &str = include_str!("assets/titlebar.html");
 
 const SPOTIFY_CLEAN_CSS: &str = include_str!("assets/spotify_clean.css");
+pub const PLAYER_THEME_JS: &str = include_str!("assets/player_theme.js");
 const SPOTIFY_BRIDGE_JS: &str = include_str!("assets/spotify_bridge.js");
 const SPOTIFY_TIER2_JS: &str = include_str!("assets/spotify_tier2.js");
 
@@ -40,7 +41,7 @@ pub fn build_init_script() -> String {
     let css_lit = quote_js_string(SPOTIFY_CLEAN_CSS);
     let shortcuts_lit = quote_js_string(&shortcuts::render_help_grid_html());
     format!(
-        "window.__RMS_CLEAN_CSS = {css_lit};\nwindow.__RMS_SHORTCUTS_HTML = {shortcuts_lit};\n{SPOTIFY_BRIDGE_JS}\n{SPOTIFY_TIER2_JS}"
+        "window.__RMS_CLEAN_CSS = {css_lit};\nwindow.__RMS_SHORTCUTS_HTML = {shortcuts_lit};\n{PLAYER_THEME_JS}\n{SPOTIFY_BRIDGE_JS}\n{SPOTIFY_TIER2_JS}"
     )
 }
 
@@ -144,9 +145,7 @@ pub fn build_action_trigger_script(action_id: &str) -> String {
 }
 
 pub fn build_seek_permille_script(permille: u16) -> String {
-    format!(
-        "(() => {{ const inp = document.querySelector('[data-testid=\"playback-progressbar\"] input[type=\"range\"], [data-testid=\"progress-bar\"] input[type=\"range\"]'); if (!inp) return; const max = Number(inp.max) || 0; if (max <= 0) return; const v = Math.round((max * {permille}) / 1000); inp.value = String(v); inp.dispatchEvent(new Event('input', {{ bubbles: true }})); inp.dispatchEvent(new Event('change', {{ bubbles: true }})); }})();"
-    )
+    format!("window.__rmsSeekRatio?.({}/1000);", permille.min(1000))
 }
 
 pub const OFFLINE_HTML: &str = r#"<!DOCTYPE html>

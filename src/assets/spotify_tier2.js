@@ -38,19 +38,8 @@
         return m ? m[1] : '';
     };
 
-    const readProgressMs = () => {
-        const inp = document.querySelector('[data-testid="playback-progressbar"] input[type="range"], [data-testid="progress-bar"] input[type="range"]');
-        if (!inp) return [0, 0];
-        let min = parseFloat(inp.min) || 0;
-        let max = parseFloat(inp.max) || 0;
-        let cur = parseFloat(inp.value) || 0;
-        if (max <= min) return [0, 0];
-        // Spotify typically exposes milliseconds (e.g. 210000); handle seconds defensively
-        const scale = max > 0 && max < 3600 ? 1000 : 1;
-        return [Math.max(0, Math.round((cur - min) * scale)), Math.max(0, Math.round((max - min) * scale))];
-    };
-
-    const collectTrackMeta = () => {
+    const trackKey = m => m.isAd ? '' : m.trackId || (m.title ? sanitizeField(m.title) + '|' + sanitizeField(m.artist) : '');
+    const collectTrackMeta = (posMs, durMs) => {
         const isAd = Boolean(window.__rmsInAdBreak?.());
         const md = navigator.mediaSession?.metadata;
         let title = (md?.title || '').trim();
@@ -83,23 +72,37 @@
                 .map((a) => extractSpotifyId(a.getAttribute('href') || '', 'artist'))
                 .filter(Boolean)
         ));
-        const [posMs, durMs] = readProgressMs();
         const playing = Boolean(window.__rmsState?.playing);
         return { trackId, title, artist, album, artUrl, posMs, durMs, playing, isAd, artistIds };
     };
 
     let lastSentTrackSig = '';
-    let lastTickEmit = 0;
+    let lastTickEmit = 0, lastSentPosition = 0;
     const sanitizeField = (s) => String(s || '').replace(/[\t\r\n]/g, ' ').trim();
 
-    window.__rmsOnTrackTick = () => {
-        const m = collectTrackMeta();
-        currentTrack = m;
-        const sig = `${m.trackId}|${m.title}|${m.artist}|${m.playing ? 1 : 0}|${m.isAd ? 1 : 0}`;
+    // Extrapolate locally between observations. Never drift through a stall.
+    let anchor = 0, sampleTime = 0;
+    const position = () => Math.min(currentTrack.durMs, anchor +
+        (currentTrack.playing ? Math.min(1250, performance.now() - sampleTime) : 0));
+    window.__rmsOnTrackTick = (pos, dur, seek) => {
+        const m = collectTrackMeta(pos, dur);
+        const previous = currentTrack;
+        const changed = trackKey(previous) !== trackKey(m);
+        const moved = previous.posMs !== pos;
         const now = performance.now();
-        if (sig !== lastSentTrackSig || (m.playing && now - lastTickEmit >= 850)) {
+        const reset = changed || previous.playing !== m.playing || previous.durMs !== dur;
+        if (reset || seek || moved) {
+            const predicted = position();
+            anchor = !reset && !seek && m.playing && Math.abs(predicted - pos) < 100 ? predicted : pos;
+            sampleTime = now;
+        }
+        currentTrack = m;
+        const sig = JSON.stringify([m.trackId,m.title,m.artist,m.album,m.artUrl,m.playing,m.isAd,dur,m.artistIds]);
+        if (sig !== lastSentTrackSig || (moved && (seek || !m.playing || Math.abs(pos - lastSentPosition) > 1500 || pos < previous.posMs))
+            || (m.playing && now - lastTickEmit >= 850)) {
             lastSentTrackSig = sig;
             lastTickEmit = now;
+            lastSentPosition = pos;
             const msg = `track:${[
                 sanitizeField(m.trackId),
                 sanitizeField(m.title),
@@ -115,11 +118,21 @@
             window.ipc?.postMessage(msg);
         }
         maybeAutoSkipFiltered(m);
-        applyDomContentFilters();
-        if (lyricsOpen && m.title && lyricsState.fetchedForKey !== (m.trackId || `${m.title}|${m.artist}`)) {
-            lyricsState.fetchedForKey = m.trackId || `${m.title}|${m.artist}`;
-            window.ipc?.postMessage('lyrics:fetch');
+        if (changed) {
+            scrubbing = false;
+            lyricsState = { fetchedForKey: '', payload: null, loading: false };
+            selectedShareIndices.clear();
+            shareBox.classList.remove('open');
+            releaseBrowse(false);
+            lyrLinesEl.scrollTop = 0;
         }
+        if (lyricsOpen || needsMiniLyrics()) requestLyrics();
+        if (lyricsOpen) {
+            if (changed || m.artUrl !== previous.artUrl || previous.title !== m.title || previous.artist !== m.artist) renderLyricsView();
+            if (reset || moved || seek) paintPlayback(reset || seek);
+            if (reset && m.playing) wakeChrome();
+        }
+        return { changed };
     };
 
     // --- AI Blocklist & 30-Day Snooze DOM Engine ---
@@ -158,11 +171,32 @@
         }, 320);
     };
 
-    const applyDomContentFilters = () => {
+    const rowSelector = '[data-testid="tracklist-row"], [data-testid="card"]';
+    const dirtyRows = new Set();
+    let rowTimer;
+    window.__rmsRowsChanged = mutations => {
+        for (const event of mutations) {
+            if (event.target.closest?.('.rms-ai-badge')) continue;
+            if (event.type === 'attributes' && event.attributeName !== 'href') continue;
+            const parent = event.target.closest?.(rowSelector);
+            if (parent) dirtyRows.add(parent);
+            event.addedNodes.forEach(node => {
+                if (node.nodeType !== 1 || node.classList.contains('rms-ai-badge')) return;
+                if (node.matches(rowSelector)) dirtyRows.add(node);
+                node.querySelectorAll(rowSelector).forEach(row => dirtyRows.add(row));
+            });
+        }
+        if (!rowTimer && dirtyRows.size) rowTimer = setTimeout(() => {
+            rowTimer = 0;
+            applyDomContentFilters(dirtyRows);
+            dirtyRows.clear();
+        }, 60);
+    };
+    const applyDomContentFilters = (rows = document.querySelectorAll(rowSelector)) => {
         ensureFilterStyles();
         const hideMode = t2.filters.mode === 'hide';
-        const rows = document.querySelectorAll('[data-testid="tracklist-row"], [data-testid="card"]');
         for (const row of rows) {
+            if (!row.isConnected) continue;
             const trackLink = row.querySelector('a[href*="/track/"]');
             const tid = extractSpotifyId(trackLink?.getAttribute('href') || '', 'track');
             const artistLinks = Array.from(row.querySelectorAll('a[href*="/artist/"]'));
@@ -190,7 +224,8 @@
                         badgeHost.appendChild(badge);
                     }
                     badge.classList.toggle('snoozed', isSnoozed);
-                    badge.textContent = isSnoozed ? 'Snoozed' : 'AI';
+                    const label = isSnoozed ? 'Snoozed' : 'AI';
+                    if (badge.textContent !== label) badge.textContent = label;
                 } else if (badge) {
                     badge.remove();
                 }
@@ -204,6 +239,11 @@
         :host { --bg0: oklch(0.14 0.01 250); --bg1: oklch(0.18 0.012 250); --bg2: oklch(0.24 0.014 250); --border: rgb(255 255 255 / 0.12); --text: oklch(0.96 0.005 250); --muted: oklch(0.70 0.01 250); --accent: oklch(0.78 0.20 148); }
         button { font: inherit; color: inherit; cursor: pointer; }
         button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+        }
+        @keyframes enter { from { opacity: 0; transform: translateY(7px); } }
+        [role="dialog"] { animation: enter 160ms ease-out; }
     `;
 
     // --- 1. Ctrl+K Command Palette ---
@@ -232,7 +272,7 @@
             .act-btn.primary { background: var(--accent); color: oklch(0.14 0.01 250); }
         </style>
         <div class="backdrop" id="cmd-back">
-            <div class="box" role="dialog" aria-label="Command Palette">
+            <div class="box" role="dialog" aria-modal="true" aria-label="Command Palette">
                 <div class="inp-wrap">
                     <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                     <input id="cmd-inp" type="text" placeholder="Type a command or search Spotify..." autocomplete="off" />
@@ -258,7 +298,10 @@
 
     const getPaletteCommands = (q) => {
         const base = [
-            { id: 'lyrics', title: 'Word-by-Word Lyrics Drawer', sub: 'Keyless synced karaoke + romanization + 1080px PNG Share Card', kbd: 'Y', run: () => window.__rmsToggleLyricsDrawer() },
+            { id: 'lyrics', title: 'Show lyrics', sub: 'Follow the current song', kbd: 'Y', run: () => { if (!lyricsOpen) window.__rmsToggleLyricsDrawer(); } },
+            { id: 'listen', title: 'Now playing', sub: 'Expand artwork, lyrics and controls', run: () => { if (!lyricsOpen) window.__rmsToggleLyricsDrawer(); setView('expanded'); } },
+            { id: 'focus', title: 'Focus on lyrics', sub: 'Full-window karaoke', run: () => { if (!lyricsOpen) window.__rmsToggleLyricsDrawer(); setView('focus'); } },
+            { id: 'queue', title: 'Show queue', sub: 'Up next in Spotify', kbd: 'Q', run: () => { closeLyricsDrawer(); closeStatsOverlay(); document.querySelector('[data-testid="control-button-queue"], [data-testid="now-playing-bar"] button[aria-label*="Queue" i]')?.click(); } },
             { id: 'mini', title: t2.miniActive ? 'Close Mini Player' : 'Open Mini Player', sub: `Compact floating bar (mode: ${t2.miniMode})`, kbd: 'Ctrl+M', run: () => window.ipc?.postMessage('mini:toggle') },
             { id: 'mini_cycle', title: 'Cycle Mini Player Mode', sub: `Current: ${t2.miniMode} (Strip -> Square -> Wide)`, kbd: '', run: () => { const ord = ['strip', 'square', 'wide']; window.ipc?.postMessage('mini:mode:' + ord[(ord.indexOf(t2.miniMode) + 1) % 3]); } },
             { id: 'stats', title: 'Listening Stats & Year Review', sub: 'All-time minutes, 24x7 heatmap, and 1080px Wrapped PNG card', kbd: '', run: () => window.__rmsOpenStats('year') },
@@ -278,8 +321,15 @@
             { id: 'prev', title: 'Previous Track', sub: 'Skip backward', kbd: 'P', run: () => window.__rmsPrevTrack?.() },
             { id: 'mute', title: 'Mute / Unmute App', sub: 'Native audio session mute', kbd: 'M', run: () => window.ipc?.postMessage('mute:toggle') },
             { id: 'download', title: 'Download Current via spotdl', sub: 'Download playing track / page URL', kbd: 'D', run: () => window.__rmsTriggerDownload?.() },
+            ...(window.__rmsState?.platformOs === 'windows' ? [{ id: 'taskbar', title: 'Taskbar progress', sub: window.__rmsProgressEnabled() ? 'On · Turn off' : 'Off · Turn on', run: window.__rmsToggleProgress }] : []),
         ];
 
+        const priority = ['lyrics','listen','focus','playpause','next','prev','queue','mini', ...recentCommands];
+        const rank = item => {
+            const i = priority.indexOf(item.id);
+            return i < 0 ? priority.length : i;
+        };
+        base.sort((a,b) => rank(a) - rank(b));
         const query = (q || '').trim().toLowerCase();
         let list = base.filter((item) => !query || item.title.toLowerCase().includes(query) || item.sub.toLowerCase().includes(query));
         if (query) {
@@ -335,10 +385,13 @@
         });
     };
 
+    let recentCommands = [];
     const runPaletteIdx = (idx) => {
         const item = filteredCmds[idx];
         if (!item) return;
+        recentCommands = [item.id, ...recentCommands.filter(id => id !== item.id)].slice(0,4);
         if (!item.stayOpen) closeCommandPalette();
+        if (item.id === 'spotify_search') { closeLyricsDrawer(); closeStatsOverlay(); }
         item.run();
     };
 
@@ -347,19 +400,23 @@
         paletteOpen = false;
         idPrompt.classList.remove('open');
         cmdHost.style.display = 'none';
+        restoreFocus(cmdHost);
+        if (lyricsOpen) paintPlayback(true);
         return true;
     };
 
     window.__rmsOpenCommandPalette = () => {
-        closeLyricsDrawer();
-        closeStatsOverlay();
+        if (paletteOpen) { cmdInp.focus(); return; }
+        rememberFocus(cmdHost);
+        stopDrawing();
+        document.documentElement.appendChild(cmdHost);
         paletteOpen = true;
         cmdHost.style.display = 'block';
         cmdInp.value = '';
         selectedCmdIdx = 0;
         idPrompt.classList.remove('open');
         renderPaletteList();
-        setTimeout(() => cmdInp.focus(), 15);
+        cmdInp.focus({preventScroll:true});
     };
 
     cmdInp.addEventListener('input', () => { selectedCmdIdx = 0; renderPaletteList(); });
@@ -403,17 +460,85 @@
             .share-modal { display: none; flex-direction: column; gap: 10px; padding: 10px; border-radius: 12px; background: var(--bg0); border: 1px solid var(--border); }
             .share-modal.open { display: flex; }
             .share-modal canvas { width: 100%; max-height: 260px; object-fit: contain; border-radius: 8px; }
+            [hidden] { display:none !important }
+            .drawer { isolation:isolate; position:relative; overflow:hidden; min-width:0; font-size:14px }
+            .drawer::before { content:""; position:absolute; inset:0; z-index:-1; background:var(--art) center/cover; filter:blur(60px) saturate(1.5); opacity:.24; pointer-events:none }
+            .actions,.transport { display:flex; align-items:center; gap:6px; flex:none }
+            .head,.transport { transition:opacity 200ms ease }
+            .head { align-items:center; flex-wrap:wrap }
+            .track-title,.track-sub { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:min(225px,45vw) }
+            .chip { min-height:30px; font-size:12px; backdrop-filter:blur(12px) }
+            .chip:disabled { opacity:.5 }
+            .stage { flex:1; min-height:0; display:flex; gap:6%; align-items:center }
+            .album { display:none; width:34%; flex:none }
+            #cover { width:100%; aspect-ratio:1; border-radius:4%; background:var(--art) center/cover,linear-gradient(135deg,#266457,#1c192a); box-shadow:0 15px 40px #0005 }
+            #song,#artist { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+            #song { margin-top:6%; font-size:clamp(21px,2.45vw,38px); letter-spacing:-.035em }
+            #artist { font-size:clamp(14px,1.4vw,22px); opacity:.78 }
+            .page { flex:1; min-width:0; position:relative; height:100% }
+            .lines { position:relative; height:100%; scroll-behavior:auto; overscroll-behavior:contain; overflow-anchor:none; scrollbar-width:thin; scrollbar-color:#ffffff33 transparent }
+            .lines::after,.lines::before { content:""; flex:none; height:40% }
+            .lines:has(.line:first-child:not(.active)):not(:has(.active))::before,.lines:not(:has(.line))::before { height:4% }
+            .lines { mask-image:linear-gradient(transparent,#000 18% 82%,transparent) }
+            .drawer:not([data-view="drawer"]) .lines { mask-image:linear-gradient(transparent,#000 26% 74%,transparent) }
+            .drawer:not([data-view="drawer"]) .line:not(.active):not(:hover) { color:#ffffff93 }
+            .drawer:not([data-view="drawer"]) .line { padding-block:clamp(7px,1.7vh,21px) }
+            .line { flex:none; color:#ffffffac; text-align:start; overflow-wrap:anywhere; white-space:pre-wrap; transition:transform 280ms ease-out,color 220ms ease,background 160ms ease; transform-origin:left }
+            .line:dir(rtl) { transform-origin:right; --direction:to left }
+            .line.active { color:white }
+            .word { font:inherit; letter-spacing:inherit }
+            .line.active .word { background:linear-gradient(var(--direction,to right),var(--accent) var(--fill,0%),white var(--fill,0%)); -webkit-background-clip:text; background-clip:text; color:transparent }
+            .line:not(.active) .word { color:inherit }
+            #follow { position:absolute; right:6%; bottom:6%; background:var(--accent); color:#081811; box-shadow:0 4px 16px #0006 }
+            .transport { gap:clamp(4px,1vw,16px); font-variant-numeric:tabular-nums; font-size:12px }
+            .transport button { border:0; border-radius:50%; background:transparent; width:32px; height:32px; flex:none; font-size:12px; padding:0; transition:transform 140ms ease }
+            .transport button:hover { transform:scale(1.08); background:#fff2 }
+            .transport button:active { transform:scale(.96) }
+            #listen-play { width:40px; height:40px; font-size:16px; background:white; color:#121518 }
+            #timeline { flex:1; width:100%; min-width:30px; height:30px; accent-color:var(--accent); cursor:pointer }
+            @supports selector(input::-webkit-slider-thumb) {
+                #timeline { appearance:none; margin:0; background:linear-gradient(to right,var(--accent) var(--at,0%),#ffffff42 var(--at,0%)) center/100% 4px no-repeat }
+                #timeline::-webkit-slider-thumb { appearance:none; width:12px; height:12px; background:#fff; border-radius:50% }
+            }
+            .drawer:not([data-view="drawer"]) { width:100%; padding:clamp(18px,3vw,60px) 5%; background:radial-gradient(ellipse at 15% 10%,#332532,transparent 75%),linear-gradient(135deg,#1b2228,#10121c) }
+            .drawer[data-view="expanded"] .album { display:block; max-width:46vh }
+            .drawer:not([data-view="drawer"]) .line { font-size:clamp(26px,3.5vw,58px); line-height:1.17; font-weight:750; letter-spacing:-.035em; transform:scale(.83); background:none }
+            .drawer:not([data-view="drawer"]) .line.active { transform:scale(1) }
+            .drawer:not([data-view="drawer"]) .rom { font-size:.52em; letter-spacing:0; color:#fff9 }
+            .drawer[data-view="focus"] .line { text-align:center; transform-origin:center; font-size:clamp(28px,4.2vw,76px) }
+            .quiet .head:not(:hover):not(:has(:focus-visible)),.quiet .transport:not(:hover):not(:has(:focus-visible)) { opacity:.15 }
+            .share-modal.open { max-height:40%; overflow:auto }
+            .share-modal canvas { min-height:80px }
+            @media(max-width:760px),(max-height:470px) {
+                .drawer[data-view="expanded"] .album { max-width:none; width:100%; height:62px }
+                .stage { flex-direction:column; gap:10px; align-items:stretch }
+                #cover { float:left; width:58px; margin-right:14px }
+                #song { margin-top:0 }
+                .page { min-height:0 }
+                .drawer { padding:10px; gap:6px }
+                .actions { gap:4px }
+                .chip { padding:4px 8px }
+            }
+            @media(max-height:470px) { .drawer[data-view="expanded"] .album { display:none } }
+            @media(prefers-reduced-motion:reduce) { .drawer .line,.transport button { transform:none !important } }
+            @media(forced-colors:active) { .line.active .word { color:CanvasText } .line.active { outline:2px solid Highlight } }
+
         </style>
         <div class="backdrop" id="lyr-back">
-            <div class="drawer" role="dialog" aria-label="Word-by-Word Lyrics">
+            <div class="drawer" role="dialog" aria-modal="true" aria-label="Word-by-Word Lyrics">
                 <div class="head">
                     <div style="min-width:0">
                         <div class="track-title" id="lyr-title">No track playing</div>
                         <div class="track-sub" id="lyr-sub">Keyless lyrics waterfall</div>
                     </div>
-                    <button type="button" class="chip" id="lyr-close" aria-label="Close">✕</button>
+                    <div class="actions">
+                        <button class="chip" id="lyr-expand">Expand</button>
+                        <button class="chip" id="lyr-focus">Focus</button>
+                        <button class="chip" id="lyr-options" aria-label="Lyric options" aria-expanded="false">•••</button>
+                        <button class="chip" id="lyr-close" aria-label="Close">✕</button>
+                    </div>
                 </div>
-                <div class="toolbar">
+                <div class="toolbar" hidden>
                     <button type="button" class="chip" id="lyr-rom">Rom: On</button>
                     <button type="button" class="chip" id="lyr-minus">-250ms</button>
                     <span class="chip" id="lyr-off" style="cursor:default">0ms</span>
@@ -432,58 +557,331 @@
                         </div>
                     </div>
                 </div>
-                <div class="lines" id="lyr-lines"></div>
+                <div class="stage">
+                    <div class="album">
+                        <div id="cover"></div>
+                        <strong id="song"></strong><span id="artist"></span>
+                    </div>
+                    <div class="page">
+                        <div class="lines" id="lyr-lines" tabindex="0" aria-label="Song lyrics"></div>
+                        <button class="chip" id="follow" hidden>Follow song</button>
+                    </div>
+                </div>
+                <div class="transport">
+                    <button id="previous" aria-label="Previous track">|◀</button>
+                    <button id="listen-play" aria-label="Play">▶</button>
+                    <button id="next" aria-label="Next track">▶|</button>
+                    <output id="elapsed"></output>
+                    <input id="timeline" type="range" min="0" max="1000" aria-label="Song position">
+                    <span id="total"></span>
+                </div>
             </div>
         </div>`;
 
     const lyrLinesEl = lyrShadow.getElementById('lyr-lines');
     const shareBox = lyrShadow.getElementById('share-box');
     const shareCanvas = lyrShadow.getElementById('share-canvas');
-    let selectedShareIndices = new Set();
+    const selectedShareIndices = new Set();
     let activeLineIdx = -1;
-    let rafHandle = 0;
-
-    const closeLyricsDrawer = () => {
-        if (!lyricsOpen) return false;
-        lyricsOpen = false;
-        lyrHost.style.display = 'none';
-        cancelAnimationFrame(rafHandle);
+    const el = id => lyrShadow.getElementById(id);
+    const drawer = lyrShadow.querySelector('.drawer');
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+    const openers = new Map();
+    const rememberFocus = host => {
+        let target = document.activeElement;
+        while (target?.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
+        openers.set(host, target);
+    };
+    const restoreFocus = host => {
+        const target = openers.get(host);
+        if (target?.isConnected) target.focus({preventScroll:true});
+        openers.delete(host);
+    };
+    window.__rmsModalKey = event => {
+        const root = paletteOpen ? cmdShadow : lyricsOpen ? lyrShadow : statsOpen ? statsShadow : null;
+        if (!root) return false;
+        if (event.key === 'Tab') {
+            const targets = [...root.querySelectorAll('button,input,select,a[href],[tabindex]')]
+                .filter(n => !n.disabled && n.tabIndex >= 0 && n.getClientRects().length);
+            const index = targets.indexOf(root.activeElement);
+            if (targets.length) targets[(index + (event.shiftKey ? -1 : 1) + targets.length) % targets.length].focus();
+            event.preventDefault();
+            event.stopPropagation();
+        } else if (root === lyrShadow && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (event.key.toLowerCase() === 'y') closeLyricsDrawer();
+            else if (event.key === ' ' && root.activeElement?.tagName !== 'BUTTON') window.__rmsPlayPause();
+            else if (event.key.toLowerCase() === 'f') setView(drawer.dataset.view === 'focus' ? 'expanded' : 'focus');
+            else if (!['ArrowLeft','ArrowRight'].includes(event.key) || root.activeElement === el('timeline')) return true;
+            else window.__rmsSeekDelta(event.key === 'ArrowRight' ? 10 : -10);
+            event.preventDefault();
+            event.stopPropagation();
+        }
         return true;
     };
 
+    let renderedPayload, renderedRom, activeWords = [], lastWord = -1;
+    let rafHandle = 0, motionHandle = 0, browseTimer, chromeTimer, manual = false;
+    const stopDrawing = () => {
+        cancelAnimationFrame(rafHandle);
+        clearTimeout(drawTimer);
+        cancelAnimationFrame(motionHandle);
+        rafHandle = motionHandle = 0;
+    };
+    const closeLyricsDrawer = () => {
+        if (!lyricsOpen) return false;
+        lyricsOpen = false;
+        stopDrawing();
+        releaseBrowse(false);
+        clearTimeout(chromeTimer);
+        lyrHost.style.display = 'none';
+        restoreFocus(lyrHost);
+        return true;
+    };
+    const needsMiniLyrics = () => t2.miniActive && t2.miniMode !== 'strip' && !t2.privateSession;
+    const requestLyrics = () => {
+        const key = trackKey(currentTrack);
+        if (!key || !currentTrack.title || lyricsState.fetchedForKey === key) return;
+        lyricsState.fetchedForKey = key;
+        lyricsState.loading = true;
+        window.ipc?.postMessage('lyrics:fetch');
+    };
     window.__rmsToggleLyricsDrawer = () => {
-        if (lyricsOpen) { closeLyricsDrawer(); return; }
+        if (lyricsOpen) return closeLyricsDrawer();
         closeCommandPalette();
         closeStatsOverlay();
+        rememberFocus(lyrHost);
+        window.__rmsSamplePlayback?.();
         lyricsOpen = true;
         lyrHost.style.display = 'block';
+        requestLyrics();
         renderLyricsView();
-        const key = currentTrack.trackId || `${currentTrack.title}|${currentTrack.artist}`;
-        if (currentTrack.title && lyricsState.fetchedForKey !== key) {
-            lyricsState.fetchedForKey = key;
-            lyricsState.loading = true;
-            renderLyricsView();
-            window.ipc?.postMessage('lyrics:fetch');
-        }
-        startKaraokeLoop();
+        setView(drawer.dataset.view || 'drawer');
+        el('lyr-expand').focus({preventScroll:true});
     };
 
-    const renderLyricsView = () => {
-        lyrShadow.getElementById('lyr-title').textContent = currentTrack.title || 'No track playing';
+    const wakeChrome = () => {
+        drawer.classList.remove('quiet');
+        clearTimeout(chromeTimer);
+        if (drawer.dataset.view === 'focus') chromeTimer = setTimeout(() => {
+            if (lyricsOpen && !paletteOpen && drawer.dataset.view === 'focus' && currentTrack.playing &&
+                lyrShadow.querySelector('.toolbar').hidden && !shareBox.classList.contains('open'))
+                drawer.classList.add('quiet');
+        }, 3000);
+    };
+    const setView = view => {
+        if (view !== drawer.dataset.view && !reduced.matches && drawer.dataset.view) {
+            drawer.querySelector('.stage').animate([
+                { opacity: .6, transform: 'translateY(5px)' },
+                { opacity: 1, transform: 'none' }
+            ], { duration: 180, easing: 'ease-out' });
+        }
+        drawer.dataset.view = view;
+        el('lyr-expand').textContent = view === 'drawer' ? 'Expand' : 'Drawer';
+        el('lyr-focus').textContent = view === 'focus' ? 'Exit focus' : 'Focus';
+        wakeChrome();
+        centerLine(true);
+    };
+    el('lyr-expand').onclick = () => setView(drawer.dataset.view === 'drawer' ? 'expanded' : 'drawer');
+    el('lyr-focus').onclick = () => setView(drawer.dataset.view === 'focus' ? 'expanded' : 'focus');
+    el('lyr-options').onclick = () => {
+        const tools = lyrShadow.querySelector('.toolbar');
+        tools.hidden = !tools.hidden;
+        el('lyr-options').setAttribute('aria-expanded', String(!tools.hidden));
+        if (tools.hidden) shareBox.classList.remove('open');
+        wakeChrome();
+    };
+    drawer.addEventListener('pointermove',wakeChrome);
+    drawer.addEventListener('focusin',wakeChrome);
+    el('listen-play').onclick = () => window.__rmsPlayPause();
+    el('previous').onclick = () => window.__rmsPrevTrack();
+    el('next').onclick = () => window.__rmsNextTrack();
+    const timeline = el('timeline');
+    let scrubbing = false;
+    timeline.oninput = () => {
+        scrubbing = true;
+        timeline.style.setProperty('--at',timeline.valueAsNumber / 10 + '%');
+        el('elapsed').textContent = formatTime(timeline.valueAsNumber * currentTrack.durMs / 1000);
+    };
+    timeline.onchange = () => {
+        scrubbing = false;
+        window.__rmsSeekRatio(timeline.valueAsNumber / 1000);
+    };
+    timeline.onpointercancel = timeline.onblur = () => { scrubbing = false; paintPlayback(true); };
+
+    // Exact critically damped step. Keep velocity across adjacent lyric targets.
+    let goal = 0, velocity = 0, previousFrame = 0;
+    const glide = now => {
+        const dt = Math.min(0.08, (now - previousFrame) / 1000);
+        previousFrame = now;
+        const error = lyrLinesEl.scrollTop - goal;
+        const term = velocity + 18 * error;
+        const decay = Math.exp(-18 * dt);
+        velocity = (velocity - 18 * term * dt) * decay;
+        if (Math.abs(error) < 1.5 || reduced.matches) {
+            lyrLinesEl.scrollTop = goal;
+            motionHandle = velocity = 0;
+        } else {
+            lyrLinesEl.scrollTop = goal + (error + term * dt) * decay;
+            motionHandle = requestAnimationFrame(glide);
+        }
+    };
+    const centerLine = snap => {
+        const row = lyrLinesEl.children[activeLineIdx];
+        if (!lyricsOpen || manual || !row || paletteOpen || document.hidden) return;
+        goal = Math.max(0,Math.min(lyrLinesEl.scrollHeight - lyrLinesEl.clientHeight,
+            row.offsetTop + (row.offsetHeight - lyrLinesEl.clientHeight) / 2));
+        if (snap || reduced.matches) {
+            cancelAnimationFrame(motionHandle);
+            motionHandle = velocity = 0;
+            lyrLinesEl.scrollTop = goal;
+        } else if (!motionHandle) {
+            previousFrame = performance.now();
+            motionHandle = requestAnimationFrame(glide);
+        }
+    };
+    const releaseBrowse = (resume = true) => {
+        clearTimeout(browseTimer);
+        manual = false;
+        el('follow').hidden = true;
+        if (resume) centerLine(false);
+    };
+    const browse = () => {
+        if (!lyricsState.payload?.synced) return;
+        cancelAnimationFrame(motionHandle);
+        motionHandle = velocity = 0;
+        manual = true;
+        el('follow').hidden = false;
+        clearTimeout(browseTimer);
+        browseTimer = setTimeout(releaseBrowse,3000);
+    };
+    el('follow').onclick = () => releaseBrowse();
+    for (const name of ['wheel','touchmove']) lyrLinesEl.addEventListener(name,browse,{passive:true});
+    lyrLinesEl.addEventListener('keydown', e => {
+        if (['ArrowDown','ArrowUp','PageDown','PageUp','Home','End'].includes(e.key)) browse();
+        const line = e.target.closest('.line');
+        if (!line || !['ArrowDown','ArrowUp'].includes(e.key)) return;
+        const next = e.key === 'ArrowUp' ? line.previousElementSibling : line.nextElementSibling;
+        if (next) {
+            e.preventDefault();
+            line.tabIndex = -1;
+            next.tabIndex = 0;
+            next.focus();
+        }
+    });
+    new ResizeObserver(() => centerLine(true)).observe(lyrLinesEl);
+
+    const formatTime = ms => Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2,'0');
+    const setText = (node,value) => { if (node.textContent !== value) node.textContent = value; };
+    const paintWords = (words,time) => {
+        for (let j = 0; j < words.length; j++) {
+            const word = words[j], node = activeWords[j];
+            if (!node) continue;
+            const end = word.endMs > word.startMs ? word.endMs : words[j+1]?.startMs || word.startMs;
+            const fraction = time < word.startMs ? 0 : reduced.matches || time >= end ? 1 :
+                (time - word.startMs) / (end - word.startMs);
+            const fill = (fraction * 100).toFixed(1) + '%';
+            if (node.style.getPropertyValue('--fill') !== fill) {
+                node.style.setProperty('--fill',fill);
+                node.classList.toggle('sung',fraction > 0);
+            }
+            if (fraction < 1 && time >= lastWord) break;
+        }
+        lastWord = time;
+    };
+    const draw = () => {
+        rafHandle = 0;
+        if (!lyricsOpen || paletteOpen || document.hidden) return;
+        const pos = position();
+        if (!scrubbing) {
+            setText(el('elapsed'),formatTime(pos));
+            const value = currentTrack.durMs ? Math.round(pos * 1000 / currentTrack.durMs) : 0;
+            if (timeline.valueAsNumber !== value || !timeline.style.getPropertyValue('--at')) {
+                timeline.value = value;
+                timeline.style.setProperty('--at',value / 10 + '%');
+                timeline.setAttribute('aria-valuetext',formatTime(pos) + ' of ' + formatTime(currentTrack.durMs));
+            }
+        }
         const p = lyricsState.payload;
-        const srcLabel = p ? `Source: ${p.source}${p.wordSynced ? ' (word-by-word)' : (p.synced ? ' (synced)' : ' (plain)')}` : (lyricsState.loading ? 'Searching betterlyrics -> apple -> lrclib -> netease...' : 'Lyrics unavailable');
-        lyrShadow.getElementById('lyr-sub').textContent = currentTrack.artist ? `${currentTrack.artist} • ${srcLabel}` : srcLabel;
+        if (p?.synced && p === renderedPayload && p.lines.length) {
+            const time = pos + (p.offsetMs || 0);
+            let lo = 0, hi = p.lines.length;
+            while (lo < hi) {
+                const mid = (lo+hi) >>> 1;
+                if (p.lines[mid].startMs <= time) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo-1 !== activeLineIdx) {
+                const old = lyrLinesEl.children[activeLineIdx];
+                old?.classList.remove('active');
+                old?.removeAttribute('aria-current');
+                for (const word of activeWords) {
+                    word.style.removeProperty('--fill');
+                    word.classList.remove('sung');
+                }
+                activeLineIdx = lo-1;
+                const row = lyrLinesEl.children[activeLineIdx];
+                row?.classList.add('active');
+                row?.setAttribute('aria-current','true');
+                if (row && !lyrShadow.activeElement?.matches('.line')) {
+                    const focusable = lyrLinesEl.querySelector('.line[tabindex="0"]');
+                    if (focusable) focusable.tabIndex = -1;
+                    row.tabIndex = 0;
+                }
+                activeWords = row ? [...row.querySelectorAll('.word')] : [];
+                lastWord = -Infinity;
+                centerLine(false);
+            }
+            if (activeWords.length) paintWords(p.lines[activeLineIdx].words,time);
+        }
+        if (currentTrack.playing && currentTrack.durMs > pos && performance.now()-sampleTime < 1250) {
+            if (activeWords.length && !reduced.matches) rafHandle = requestAnimationFrame(draw);
+            else drawTimer = setTimeout(draw,100);
+        }
+    };
+    let drawTimer;
+    const paintPlayback = snap => {
+        cancelAnimationFrame(rafHandle);
+        clearTimeout(drawTimer);
+        if (!lyricsOpen || paletteOpen) return;
+        const play = el('listen-play');
+        setText(play,currentTrack.playing ? 'Ⅱ' : '▶');
+        play.setAttribute('aria-label',currentTrack.playing ? 'Pause' : 'Play');
+        timeline.disabled = currentTrack.isAd || !currentTrack.durMs;
+        setText(el('total'),formatTime(currentTrack.durMs));
+        if (!currentTrack.playing) drawer.classList.remove('quiet');
+        draw();
+        if (snap) centerLine(true);
+    };
+    reduced.addEventListener('change',() => paintPlayback(true));
+    document.addEventListener('visibilitychange',() => {
+        if (document.hidden) stopDrawing();
+        else if (lyricsOpen) paintPlayback(true);
+    });
+
+    const renderLyricsView = () => {
+        const p = lyricsState.payload;
+        const title = currentTrack.isAd ? 'Ad break' : currentTrack.title || 'Nothing playing';
+        el('song').textContent = el('lyr-title').textContent = title;
+        el('artist').textContent = currentTrack.isAd ? '' : currentTrack.artist;
+        el('lyr-sub').textContent = [el('artist').textContent, p?.source, p && (p.wordSynced ? 'Karaoke' : p.synced ? 'Synced' : 'Plain text')].filter(Boolean).join(' · ');
+        window.__rmsThemeCover?.(drawer, currentTrack.isAd ? '' : currentTrack.artUrl);
+        el('lyr-share').disabled = !p?.lines?.length;
+        paintPlayback(true);
         const romBtn = lyrShadow.getElementById('lyr-rom');
         romBtn.textContent = `Rom: ${t2.romanizeEnabled ? 'On' : 'Off'}`;
         romBtn.classList.toggle('on', t2.romanizeEnabled);
         lyrShadow.getElementById('lyr-off').textContent = `${p?.offsetMs || 0}ms`;
 
-        lyrLinesEl.textContent = '';
+        if (renderedPayload === p && p && renderedRom === t2.romanizeEnabled) return;
+        renderedPayload = p;
+        renderedRom = t2.romanizeEnabled;
+        lyrLinesEl.replaceChildren();
         activeLineIdx = -1;
+        activeWords = [];
         if (!p || !p.lines?.length) {
             const empty = document.createElement('div');
             empty.style.cssText = 'color:var(--muted);font-size:13px;padding:18px 8px;';
-            empty.textContent = lyricsState.loading ? 'Fetching word-by-word lyrics...' : 'No synced lyrics found for this track yet.';
+            empty.textContent = lyricsState.loading ? 'Looking for lyrics…' : currentTrack.title && !currentTrack.isAd ? 'No lyrics found. Try Refresh in the options menu.' : 'Play a song to see lyrics here.';
             lyrLinesEl.appendChild(empty);
             return;
         }
@@ -492,6 +890,8 @@
             btn.type = 'button';
             btn.className = 'line';
             btn.dataset.idx = String(idx);
+            btn.tabIndex = idx === 0 ? 0 : -1;
+            btn.dir = 'auto';
             if (selectedShareIndices.has(idx)) btn.classList.add('sel');
             const lineWrap = document.createElement('div');
             if (line.words && line.words.length) {
@@ -522,47 +922,14 @@
                     return;
                 }
                 if (p.synced && currentTrack.durMs > 0) {
+                    releaseBrowse(false);
                     const ratio = Math.max(0, Math.min(1, (line.startMs - (p.offsetMs || 0)) / currentTrack.durMs));
                     window.__rmsSeekRatio?.(ratio);
                 }
             });
             lyrLinesEl.appendChild(btn);
         });
-    };
-
-    const startKaraokeLoop = () => {
-        cancelAnimationFrame(rafHandle);
-        const step = () => {
-            if (!lyricsOpen) return;
-            const p = lyricsState.payload;
-            if (p && p.synced && p.lines?.length) {
-                const [posMs] = readProgressMs();
-                const tMs = posMs + (p.offsetMs || 0);
-                let foundIdx = -1;
-                for (let i = 0; i < p.lines.length; i++) {
-                    if (tMs >= p.lines[i].startMs) foundIdx = i;
-                    else break;
-                }
-                if (foundIdx !== activeLineIdx) {
-                    if (activeLineIdx >= 0) lyrLinesEl.children[activeLineIdx]?.classList.remove('active');
-                    activeLineIdx = foundIdx;
-                    if (activeLineIdx >= 0) {
-                        const row = lyrLinesEl.children[activeLineIdx];
-                        row?.classList.add('active');
-                        row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-                    }
-                }
-                if (activeLineIdx >= 0) {
-                    const activeRow = lyrLinesEl.children[activeLineIdx];
-                    activeRow?.querySelectorAll('.word').forEach((sp) => {
-                        const ws = Number(sp.dataset.start);
-                        sp.classList.toggle('sung', tMs >= ws);
-                    });
-                }
-            }
-            rafHandle = requestAnimationFrame(step);
-        };
-        rafHandle = requestAnimationFrame(step);
+        paintPlayback(true);
     };
 
     const drawLyricShareCard = async () => {
@@ -703,7 +1070,7 @@
             .heat-lbl { font-size: 10px; color: var(--muted); }
         </style>
         <div class="backdrop" id="st-back">
-            <div class="card" role="dialog" aria-label="Listening Stats and Year Review">
+            <div class="card" role="dialog" aria-modal="true" aria-label="Listening Stats and Year Review">
                 <div class="head">
                     <div><strong style="font-size:17px">Listening Stats &amp; Year Review</strong><div style="font-size:12px;color:var(--muted)">Privacy-first local stats (≥30s streams, excludes Private Session)</div></div>
                     <button type="button" class="tab" id="st-close">✕</button>
@@ -723,17 +1090,20 @@
         if (!statsOpen) return false;
         statsOpen = false;
         statsHost.style.display = 'none';
+        restoreFocus(statsHost);
         return true;
     };
 
     window.__rmsOpenStats = (tab) => {
         closeCommandPalette();
         closeLyricsDrawer();
+        if (!statsOpen) rememberFocus(statsHost);
         activeStatsTab = tab || 'year';
         statsOpen = true;
         statsHost.style.display = 'block';
         window.ipc?.postMessage('stats:request');
         renderStatsView();
+        statsShadow.querySelector('button')?.focus();
     };
 
     const renderStatsView = () => {
@@ -1032,26 +1402,41 @@
         return false;
     };
 
-    window.__rmsCloseTier2Overlays = () => closeCommandPalette() || closeLyricsDrawer() || closeStatsOverlay();
+    window.__rmsCloseTier2Overlays = () => {
+        if (paletteOpen) return closeCommandPalette();
+        if (lyricsOpen && shareBox.classList.contains('open')) {
+            shareBox.classList.remove('open');
+            el('lyr-share').focus();
+            return true;
+        }
+        return closeLyricsDrawer() || closeStatsOverlay();
+    };
 
     // --- Backend Sync Entrypoints ---
+    let filterSignature;
     window.__rmsTier2Sync = (next) => {
+        const signature = next?.filters && JSON.stringify(next.filters);
+        const filtersChanged = signature && signature !== filterSignature;
         Object.assign(t2, next || {});
-        if (next?.filters) {
+        if (filtersChanged) {
+            filterSignature = signature;
             t2.aiSet = new Set(next.filters.aiArtists || []);
             t2.snoozeArtistSet = new Set(next.filters.snoozedArtists || []);
             t2.snoozeTrackSet = new Set(next.filters.snoozedTracks || []);
         }
         window.__rmsUpdatePrivPopLabel?.(t2.privateSession, t2.privateMins || 0);
         mountHotkeyCustomizer();
-        applyDomContentFilters();
+        if (filtersChanged) applyDomContentFilters();
+        if (needsMiniLyrics()) requestLyrics();
         if (paletteOpen) renderPaletteList();
         if (lyricsOpen) renderLyricsView();
         if (statsOpen) renderStatsView();
     };
 
     window.__rmsLyricsData = (data) => {
-        if (!data) return;
+        const key = trackKey(currentTrack);
+        if (!data || !key || (data.trackKey && data.trackKey !== key) ||
+            (data.payload?.trackKey && data.payload.trackKey !== key)) return;
         lyricsState.loading = Boolean(data.loading);
         if (data.payload !== undefined) {
             lyricsState.payload = data.payload;
@@ -1071,6 +1456,7 @@
         if (!document.getElementById('rms-lyrics-host')) root.appendChild(lyrHost);
         if (!document.getElementById('rms-stats-host')) root.appendChild(statsHost);
         mountHotkeyCustomizer();
+        window.__rmsSamplePlayback?.();
     };
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountHosts, { once: true });

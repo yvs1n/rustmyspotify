@@ -30,7 +30,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="styles.css?v=0.3.5" />
+  <link rel="stylesheet" href="styles.css?v=listening1" />
 
   <script type="application/ld+json">
   {
@@ -156,10 +156,11 @@
           <div class="stage-bar">
             <div class="stage-id">
               <img src="assets/logo-rusted.svg?v=0.3.5" alt="" width="18" height="18" />
-              <span>Interactive Window Preview — Click titlebar, search, playlists, or playback</span>
+              <span>Silent preview · Try lyrics, then minimize the player</span>
             </div>
 
             <div class="stage-hotspots" role="group" aria-label="Jump to simulated feature">
+              <button type="button" class="try-lyrics" aria-pressed="false" id="tryLyrics">Show lyrics</button>
               <button type="button" class="hotspot-chip" aria-pressed="true" data-zone="titlebar">01 Custom Titlebar</button>
               <button type="button" class="hotspot-chip" aria-pressed="false" data-zone="adblock">02 Brave Adblock</button>
               <button type="button" class="hotspot-chip" aria-pressed="false" data-zone="mixer">03 Per-App Audio</button>
@@ -234,7 +235,14 @@
 
             <!-- Minimized Taskbar Notice -->
             <div class="rms-sim-minimized is-hidden" id="simMinimizedOverlay">
-              <p>Minimized to Windows Taskbar — hover controls stay active in the taskbar thumbnail.</p>
+              <strong id="miniSong"></strong>
+              <span id="miniLine"></span>
+              <div class="demo-taskbar">
+                <div id="taskProgress"><img alt="" src="assets/logo-rusted.svg" width="24" height="24"></div>
+                <output id="taskTime"></output>
+                <button type="button" class="try-lyrics" id="miniToggle">Play</button>
+              </div>
+              <small>Windows taskbar preview</small>
               <button type="button" class="btn btn-signal" id="simRestoreBtn">Restore Window</button>
             </div>
 
@@ -266,6 +274,16 @@
             </div>
 
             <!-- Simulated 3-Column Spotify / Apple HIG Body -->
+            <div id="demoLyrics" hidden>
+              <div class="demo-art"><div></div><strong id="listenTitle"></strong><small id="listenArtist"></small></div>
+              <div class="demo-lines">
+                <small>UPCOMING FEATURE · CLICK A LINE TO SEEK</small>
+                <button type="button"></button>
+                <button type="button"></button>
+                <button type="button"></button>
+                <button type="button" class="try-lyrics" id="listenMinimize">Minimize to taskbar ↘</button>
+              </div>
+            </div>
             <div class="rms-sp-body">
               <aside class="rms-sp-pane rms-sp-sidebar">
                 <div class="rms-fusion-brand">
@@ -684,6 +702,7 @@
             <div class="kbd-card">
               <div class="kbd-card-title">Views &amp; App Tools</div>
               <div class="kbd-row"><span>Search / Exit</span><span class="kbd-keys"><kbd class="rms-key">/</kbd><kbd class="rms-key">Esc</kbd></span></div>
+              <div class="kbd-row"><span>Preview branch · Commands / Focus in lyrics</span><span class="kbd-keys"><kbd class="rms-key">Ctrl+K</kbd><kbd class="rms-key">F</kbd></span></div>
               <div class="kbd-row"><span>Queue / Lyrics / NPV</span><span class="kbd-keys"><kbd class="rms-key">Q</kbd><kbd class="rms-key">Y</kbd><kbd class="rms-key">V</kbd></span></div>
               <div class="kbd-row"><span>Download / Shield</span><span class="kbd-keys"><kbd class="rms-key">D</kbd><kbd class="rms-key">B</kbd></span></div>
               <div class="kbd-row"><span>Shortcuts Help</span><span class="kbd-keys"><kbd class="rms-key">?</kbd><kbd class="rms-key">Ctrl+/</kbd></span></div>
@@ -743,7 +762,7 @@
 
             <div class="release-cmd-row">
               <code id="releaseVerifyCmd">scoop bucket add rustmyspotify https://github.com/yvs1n/rustmyspotify &amp;&amp; scoop install rustmyspotify</code>
-              <button type="button" class="icon-btn" id="copyCmdBtn" aria-label="Copy verification command" title="Copy command">
+              <button type="button" class="icon-btn" id="copyCmdBtn" aria-label="Copy install command" title="Copy command">
                 <svg class="blur-swap" data-copy-idle width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="9" y="9" width="13" height="13" rx="2"></rect>
                   <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -899,6 +918,6 @@
   </footer>
 
   <script src="changelog.js?v=0.3.5" defer></script>
-  <script src="app.js?v=0.3.5" defer></script>
+  <script src="app.js?v=listening1" defer></script>
 </body>
 </html>
